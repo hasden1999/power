@@ -506,56 +506,70 @@ export class SettingsScreen {
     `;
     root.appendChild(backupCard);
 
-    // 6. Admin Session & Logout Card — ONLY rendered when an authenticated session exists (H-3)
+    // 6. Session Security & Logout Card (always visible for easy logout / switching to login)
     const session = authService.getSession();
-    if (session !== null) {
-      const isSuperAdmin = session.role === 'super_admin';
-      const sessionRoleLabel = isSuperAdmin
-        ? `مدير المنصة (${escapeHtml(session.username)})`
-        : `مستخدم مسجل (${escapeHtml(session.username)})`;
+    const isSuperAdmin = session?.role === 'super_admin';
+    const sessionRoleLabel = isSuperAdmin
+      ? `مدير المنصة (${escapeHtml(session?.username || 'ادمن')})`
+      : session
+        ? `مستخدم مسجل (${escapeHtml(session.username)})`
+        : `صاحب المولدة (${escapeHtml(tenant?.ownerName || 'وضع التشغيل المحلي')})`;
 
-      const sessionTypeBadge = isSuperAdmin
-        ? '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-purple-950 text-purple-300 border border-purple-800/60">مدير عام 🛡️</span>'
-        : '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-cyan-950 text-cyan-300 border border-cyan-800/60">جلسة نشطة</span>';
+    const sessionTypeBadge = isSuperAdmin
+      ? '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-purple-950 text-purple-300 border border-purple-800/60">مدير عام 🛡️</span>'
+      : '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-cyan-950 text-cyan-300 border border-cyan-800/60">صاحب المولدة ⚡</span>';
 
-      const securityCard = document.createElement('section');
-      securityCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
-      securityCard.innerHTML = `
-        <div class="flex items-center justify-between gap-2 flex-wrap">
-          <div>
-            <h3 class="text-sm font-black text-white flex items-center gap-2">🔐 جلسة الإدارة النشطة</h3>
-            <p class="text-slate-400 text-[11px] mt-0.5">إنهاء جلسة الإدارة والعودة لوضع التشغيل القياسي للمولدة</p>
-          </div>
-          ${sessionTypeBadge}
+    const securityCard = document.createElement('section');
+    securityCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
+    securityCard.innerHTML = `
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <h3 class="text-sm font-black text-white flex items-center gap-2">🔐 أمان الجلسة وتسجيل الخروج</h3>
+          <p class="text-slate-400 text-[11px] mt-0.5">إدارة جلسة الدخول الحالية والتبديل إلى شاشة تسجيل الدخول</p>
         </div>
+        ${sessionTypeBadge}
+      </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-          <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-            <span class="text-slate-400 block text-[10px]">المستخدم الحالي</span>
-            <span class="font-bold text-white">${sessionRoleLabel}</span>
-          </div>
-          <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-            <span class="text-slate-400 block text-[10px]">المولدة النشطة</span>
-            <span class="font-bold text-cyan-300">${escapeHtml(tenant?.name || settings.generatorName)}</span>
-          </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+        <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+          <span class="text-slate-400 block text-[10px]">الحساب الحالي</span>
+          <span class="font-bold text-white">${sessionRoleLabel}</span>
         </div>
+        <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+          <span class="text-slate-400 block text-[10px]">المولدة النشطة</span>
+          <span class="font-bold text-cyan-300">${escapeHtml(tenant?.name || settings.generatorName)}</span>
+        </div>
+      </div>
 
-        <div class="pt-3 border-t border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-          <div>
-            <h4 class="font-bold text-slate-200">تسجيل الخروج من جلسة الإدارة</h4>
-            <p class="text-slate-400 text-[11px] mt-0.5">
-              سيتم إنهاء جلسة الإدارة وإعادة المولدة الأصلية إذا كنت في وضع المعاينة
-            </p>
-          </div>
+      <div class="pt-3 border-t border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+        <div>
+          <h4 class="font-bold text-slate-200">${isSuperAdmin ? 'تسجيل الخروج من جلسة الإدارة' : 'تسجيل الخروج / الانتقال لشاشة الدخول'}</h4>
+          <p class="text-slate-400 text-[11px] mt-0.5">
+            ${
+              isSuperAdmin
+                ? 'سيتم إنهاء جلسة الإدارة وإغلاق صلاحيات المدير والانتقال لشاشة الدخول'
+                : 'تسجيل الخروج من الجلسة الحالية والانتقال إلى شاشة تسجيل الدخول'
+            }
+          </p>
+        </div>
+        <div class="flex items-center gap-2 shrink-0 flex-wrap">
+          ${
+            isSuperAdmin
+              ? `<button type="button" id="open-admin-panel-btn"
+                  class="min-h-[44px] px-4 py-2.5 rounded-xl bg-purple-950/70 hover:bg-purple-900 text-purple-200 border border-purple-800/70 font-bold text-xs shadow-md transition active:scale-95 cursor-pointer flex items-center justify-center gap-1.5">
+                  <span>🛡️ لوحة الإدارة</span>
+                </button>`
+              : ''
+          }
           <button type="button" id="logout-btn"
-            class="min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-800/70 font-bold text-xs shadow-md transition active:scale-95 cursor-pointer flex items-center justify-center gap-2 shrink-0">
-            <span>إنهاء جلسة الإدارة</span>
+            class="min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-800/70 font-bold text-xs shadow-md transition active:scale-95 cursor-pointer flex items-center justify-center gap-2">
+            <span>تسجيل الخروج</span>
             <span>🚪</span>
           </button>
         </div>
-      `;
-      root.appendChild(securityCard);
-    }
+      </div>
+    `;
+    root.appendChild(securityCard);
 
     this.container.appendChild(root);
     this.attachEventListeners();
@@ -842,11 +856,16 @@ export class SettingsScreen {
       });
     });
 
-    // 9. Admin Logout button (restores preview tenant & navigates to #subscribers)
+    // 9. Open Admin Panel & Logout buttons
+    const openAdminBtn = document.getElementById('open-admin-panel-btn');
+    openAdminBtn?.addEventListener('click', () => {
+      window.location.hash = '#admin';
+    });
+
     const logoutBtn = document.getElementById('logout-btn');
     logoutBtn?.addEventListener('click', async () => {
       const confirmed = confirm(
-        'هل أنت متأكد من إنهاء جلسة الإدارة؟\nسيتم إغلاق صلاحيات المدير والعودة إلى شاشة المشتركين.'
+        'هل أنت متأكد من تسجيل الخروج؟\nسيتم إنهاء الجلسة الحالية والانتقال إلى شاشة تسجيل الدخول.'
       );
       if (!confirmed) return;
 
@@ -868,7 +887,7 @@ export class SettingsScreen {
       }
 
       authService.logout();
-      window.location.hash = '#subscribers';
+      window.location.hash = '#login';
     });
   }
 

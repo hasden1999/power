@@ -380,6 +380,12 @@ describe('Real SQLite 3.53.4 WASM End-to-End Business Logic & Super Admin Tests'
       assert.equal(newCredsLogin.success, true);
       assert.equal(authService.isSuperAdmin(), true);
 
+      // Re-running ensureDefaultAdmin() must NEVER overwrite a customized admin password!
+      await authService.ensureDefaultAdmin();
+      authService.logout();
+      assert.equal((await authService.login('أبو علي', '5566')).success, true);
+      assert.equal((await authService.login('ادمن', '1234')).success, false);
+
       // 2. White-label Platform Settings saved & persisted
       const updatedCfg = await db.updatePlatformConfig({
         shortName: 'مولدات بغداد برو',

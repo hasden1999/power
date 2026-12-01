@@ -22,6 +22,7 @@ const LOCKOUT_KEY = 'ampereji_auth_lockout_v1';
 const DEFAULT_ADMIN_USERNAME = 'admin';
 const DEFAULT_ADMIN_ALIASES = new Set(['admin', 'ادمن', 'أدمن', 'آدمن', 'إدمن']);
 const DEFAULT_ADMIN_PASSWORD = '1234';
+const LEGACY_DEFAULT_ADMIN_PASSWORD = 'power';
 const MIN_PASSWORD_LENGTH = 4;
 
 const PBKDF2_ITERATIONS = 210_000;
@@ -143,7 +144,38 @@ export class AuthService {
     let created = false;
     this.bootstrapPromise = (async () => {
       const adminCount = await db.countAuthUsers('super_admin');
-      if (adminCount > 0) return;
+      if (adminCount > 0) {
+        // Auto-migrate untouched legacy default admin password ('power' -> '1234')
+        // so existing installations work seamlessly without overwriting any custom password.
+        const existingAdmin = await db.getAuthUserByUsername(DEFAULT_ADMIN_USERNAME);
+        if (existingAdmin && existingAdmin.role === 'super_admin') {
+          try {
+            const packed = unpackHash(existingAdmin.passwordHash);
+            const legacyDerived = await derivePasswordHash(
+              LEGACY_DEFAULT_ADMIN_PASSWORD,
+              bytesFromBase64(existingAdmin.salt || ''),
+              packed.iterations
+            );
+            if (constantTimeEqual(legacyDerived, packed.hash)) {
+              const newSalt = getCrypto().getRandomValues(new Uint8Array(SALT_BYTES));
+              const newHash = await derivePasswordHash(DEFAULT_ADMIN_PASSWORD, newSalt, PBKDF2_ITERATIONS);
+              await db.updateAuthUserPassword(
+                existingAdmin.id,
+                packageHash(newHash, PBKDF2_ITERATIONS),
+                base64FromBytes(newSalt)
+              );
+              // Clear any stale lockout on default aliases after migration
+              for (const alias of DEFAULT_ADMIN_ALIASES) {
+                this.clearLockout(alias);
+              }
+              console.info('[Auth] Migrated untouched legacy default admin password to 1234.');
+            }
+          } catch {
+            // Non-fatal: leave existing account intact
+          }
+        }
+        return;
+      }
 
       const existing = await db.getAuthUserByUsername(DEFAULT_ADMIN_USERNAME);
       if (existing) {
