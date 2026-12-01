@@ -1,7 +1,7 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { MemoryDbBridge, roundIQD, formatIQD } from '../harness/dbDriver.ts';
-import { SAMPLE_SUBSCRIBERS, SAMPLE_EXPENSES, DEFAULT_GENERATOR_CONFIG } from '../harness/iraqiFixtures.ts';
+import { SAMPLE_SUBSCRIBERS, SAMPLE_EXPENSES } from '../harness/iraqiFixtures.ts';
 
 describe('Tier 1: Feature Coverage (F17 - F20) - Financial & Business Operations', () => {
   let db: MemoryDbBridge;

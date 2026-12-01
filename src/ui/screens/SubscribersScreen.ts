@@ -1,36 +1,92 @@
 /**
  * src/ui/screens/SubscribersScreen.ts
- * Subscribers Screen: List, Search, Filter, Add, Edit, Delete & Contact
+ * Subscribers Screen: List, Debounced Search, Filter, Archive/Restore, Add, Edit, Safe Delete & Contact
  * Mobile-First Vanilla TypeScript
  */
 
 import { db } from '../../db/database.ts';
-import { getEntitlement, entitlementLockMessage } from '../../services/entitlementService.ts';
+import {
+  getEntitlement,
+  entitlementLockMessage,
+  canPerformMutation,
+  type EntitlementResult,
+} from '../../services/entitlementService.ts';
 import { licenseLockModal } from '../components/LicenseLockModal.ts';
 import { escapeHtml } from '../../utils/security.ts';
-import type { Subscriber, LineType, LineStatus } from '../../types/index.ts';
+import {
+  buildWhatsAppUrl,
+  sanitizeTelHref,
+  formatPhoneDisplay,
+  formatIQD,
+} from '../../utils/money.ts';
+import type { Subscriber, LineType, LineStatus, AppSettings } from '../../types/index.ts';
+
+const FILTER_ACTIVE_CLASS =
+  'min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap bg-cyan-950 text-cyan-300 border border-cyan-700/60';
+const FILTER_INACTIVE_CLASS =
+  'min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap bg-slate-800/60 text-slate-400 hover:text-slate-200 border border-transparent';
+const ARCHIVE_ACTIVE_CLASS =
+  'min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap bg-amber-950/80 text-amber-300 border border-amber-700/70';
+const ARCHIVE_INACTIVE_CLASS =
+  'min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap bg-slate-800/60 text-slate-400 hover:text-slate-200 border border-transparent';
 
 export class SubscribersScreen {
   private container: HTMLElement;
   private subscribers: Subscriber[] = [];
   private searchQuery: string = '';
   private currentFilter: string = 'الكل';
+  private showArchived: boolean = false;
+  private settings: AppSettings | null = null;
   private modalElement: HTMLElement | null = null;
   private editingSubscriber: Subscriber | null = null;
+  private filterButtons: Map<string, HTMLButtonElement> = new Map();
+  private archiveToggleBtn: HTMLButtonElement | null = null;
+  private searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private loadSeq: number = 0;
 
   constructor(container: HTMLElement) {
     this.container = container;
   }
 
+  private getLockBannerTitle(entitlement: EntitlementResult): string {
+    if (entitlement.source === 'blocked') {
+      return 'حساب المولدة موقوف';
+    }
+    if (entitlement.source === 'clock_tampered') {
+      return 'تنبيه: تلاعب بتاريخ أو ساعة الجهاز';
+    }
+    return 'انتهت صلاحية استخدام المنظومة';
+  }
+
+  private updateFilterButtons(): void {
+    for (const [filterKey, btn] of this.filterButtons) {
+      btn.className = this.currentFilter === filterKey ? FILTER_ACTIVE_CLASS : FILTER_INACTIVE_CLASS;
+    }
+    if (this.archiveToggleBtn) {
+      this.archiveToggleBtn.className = this.showArchived
+        ? ARCHIVE_ACTIVE_CLASS
+        : ARCHIVE_INACTIVE_CLASS;
+      this.archiveToggleBtn.setAttribute('aria-pressed', String(this.showArchived));
+    }
+  }
+
   public async render(): Promise<void> {
+    if (this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+
     this.container.innerHTML = '';
+    this.filterButtons.clear();
+    this.archiveToggleBtn = null;
+    this.settings = await db.getSettings();
 
     const root = document.createElement('div');
     root.className = 'space-y-4';
 
-    // 0. License lock banner if subscription is expired/blocked
+    // 0. License lock banner if subscription is expired/blocked/clock-tampered
     const entitlement = await getEntitlement();
-    if (!entitlement.status.canAddRecords) {
+    if (!canPerformMutation(entitlement, 'add')) {
       const lockBanner = document.createElement('div');
       lockBanner.className =
         'p-3.5 rounded-2xl bg-gradient-to-r from-rose-950/80 to-slate-900 border border-rose-800/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shadow-lg';
@@ -38,13 +94,13 @@ export class SubscribersScreen {
         <div class="flex items-center gap-2.5">
           <span class="text-xl">🔒</span>
           <div>
-            <div class="font-bold text-rose-300">انتهت صلاحية استخدام المنظومة</div>
-            <div class="text-[11px] text-slate-300">إضافة وتعديل المشتركين مقفلة حالياً. السجلات محفوظة ويمكنك استعراضها.</div>
+            <div class="font-bold text-rose-300">${escapeHtml(this.getLockBannerTitle(entitlement))}</div>
+            <div class="text-[11px] text-slate-300">${escapeHtml(entitlementLockMessage(entitlement))}</div>
           </div>
         </div>
         <button type="button" id="sub-renew-btn"
           class="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer shrink-0">
-          <span>💬 تفعيل (واتساب / اتصال)</span>
+          <span>💬 تفعيل / دعم فني</span>
         </button>
       `;
       lockBanner.querySelector('#sub-renew-btn')?.addEventListener('click', () => {
@@ -60,10 +116,10 @@ export class SubscribersScreen {
     const titleGroup = document.createElement('div');
     const title = document.createElement('h2');
     title.className = 'text-xl font-black text-white flex items-center gap-2';
-    title.innerHTML = '👥 إدارة المشتركين';
+    title.textContent = '👥 إدارة المشتركين';
     const subtitle = document.createElement('p');
     subtitle.className = 'text-xs text-slate-400';
-    subtitle.textContent = 'سجل بيانات المشتركين والأمبيرات وعناوين الخطوط';
+    subtitle.textContent = 'سجل بيانات المشتركين والأمبيرات وأرقام القواطع وعناوين الخطوط';
     titleGroup.appendChild(title);
     titleGroup.appendChild(subtitle);
 
@@ -71,8 +127,10 @@ export class SubscribersScreen {
     addBtn.type = 'button';
     addBtn.className =
       'min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold text-xs shadow-lg transition active:scale-95 cursor-pointer flex items-center justify-center gap-2';
-    addBtn.innerHTML = '➕ إضافة مشترك جديد';
-    addBtn.addEventListener('click', () => this.openSubscriberModal());
+    addBtn.textContent = '➕ إضافة مشترك جديد';
+    addBtn.addEventListener('click', () => {
+      void this.openSubscriberModal();
+    });
 
     header.appendChild(titleGroup);
     header.appendChild(addBtn);
@@ -84,13 +142,19 @@ export class SubscribersScreen {
 
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
-    searchInput.placeholder = 'بحث بالاسم، رقم الهاتف، الزقاق أو المحلة...';
+    searchInput.placeholder = 'بحث بالاسم، الهاتف، رقم القاطع، الزقاق أو المحلة...';
     searchInput.value = this.searchQuery;
     searchInput.className =
       'flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-sm text-slate-100 placeholder-slate-400 focus:outline-none focus:border-cyan-500';
     searchInput.addEventListener('input', (e) => {
       this.searchQuery = (e.target as HTMLInputElement).value;
-      this.loadSubscribers();
+      if (this.searchDebounceTimer !== null) {
+        clearTimeout(this.searchDebounceTimer);
+      }
+      this.searchDebounceTimer = setTimeout(() => {
+        this.searchDebounceTimer = null;
+        void this.loadSubscribers();
+      }, 200);
     });
 
     const filterGroup = document.createElement('div');
@@ -100,18 +164,31 @@ export class SubscribersScreen {
     for (const f of filters) {
       const fBtn = document.createElement('button');
       fBtn.type = 'button';
-      fBtn.className = `min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${
-        this.currentFilter === f
-          ? 'bg-cyan-950 text-cyan-300 border border-cyan-700/60'
-          : 'bg-slate-800/60 text-slate-400 hover:text-slate-200 border border-transparent'
-      }`;
       fBtn.textContent = f;
       fBtn.addEventListener('click', () => {
         this.currentFilter = f;
-        this.loadSubscribers();
+        this.updateFilterButtons();
+        void this.loadSubscribers();
       });
+      this.filterButtons.set(f, fBtn);
       filterGroup.appendChild(fBtn);
     }
+
+    const archiveBtn = document.createElement('button');
+    archiveBtn.type = 'button';
+    archiveBtn.textContent = '📦 المؤرشفين';
+    archiveBtn.addEventListener('click', () => {
+      this.showArchived = !this.showArchived;
+      if (this.showArchived && this.currentFilter === 'نشط') {
+        this.currentFilter = 'الكل';
+      }
+      this.updateFilterButtons();
+      void this.loadSubscribers();
+    });
+    this.archiveToggleBtn = archiveBtn;
+    filterGroup.appendChild(archiveBtn);
+
+    this.updateFilterButtons();
 
     filterSection.appendChild(searchInput);
     filterSection.appendChild(filterGroup);
@@ -135,24 +212,37 @@ export class SubscribersScreen {
   }
 
   private async loadSubscribers(): Promise<void> {
+    const seq = ++this.loadSeq;
     const listEl = document.getElementById('subscribers-list');
     const statsEl = document.getElementById('subscribers-stats');
     if (!listEl) return;
 
-    listEl.innerHTML = '<div class="text-center py-8 text-slate-400 text-xs">جاري تحميل المشتركين...</div>';
+    listEl.innerHTML =
+      '<div class="text-center py-8 text-slate-400 text-xs">جاري تحميل المشتركين...</div>';
 
     try {
-      this.subscribers = await db.getSubscribers(this.searchQuery, this.currentFilter);
+      const fetched = await db.getSubscribers(
+        this.searchQuery,
+        this.currentFilter,
+        undefined,
+        this.showArchived
+      );
 
-      // Render Stats
+      // Guard against stale async responses
+      if (seq !== this.loadSeq) return;
+
+      this.subscribers = fetched;
+
+      // Render Stats — totalAmps MUST sum ONLY active non-archived subscribers
       if (statsEl) {
         const total = this.subscribers.length;
-        const active = this.subscribers.filter((s) => s.lineStatus === 'نشط').length;
-        const totalAmps = this.subscribers.reduce((sum, s) => sum + s.amperes, 0);
+        const activeSubs = this.subscribers.filter((s) => s.lineStatus === 'نشط' && !s.isArchived);
+        const active = activeSubs.length;
+        const totalAmps = activeSubs.reduce((sum, s) => sum + s.amperes, 0);
 
         statsEl.innerHTML = `
           <div class="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
-            <span class="text-slate-400 block text-[10px]">المجموع</span>
+            <span class="text-slate-400 block text-[10px]">المجموع المعروض</span>
             <span class="text-sm font-black text-white">${total} مشترك</span>
           </div>
           <div class="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
@@ -160,7 +250,7 @@ export class SubscribersScreen {
             <span class="text-sm font-black text-emerald-400">${active} مشترك</span>
           </div>
           <div class="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
-            <span class="text-cyan-400 block text-[10px]">الأمبيرية</span>
+            <span class="text-cyan-400 block text-[10px]">الأمبيرية النشطة</span>
             <span class="text-sm font-black text-cyan-400">${totalAmps.toFixed(1)} أمبير</span>
           </div>
         `;
@@ -171,7 +261,7 @@ export class SubscribersScreen {
           <div class="text-center py-12 rounded-2xl bg-slate-900/60 border border-slate-800 p-6 text-slate-400">
             <div class="text-3xl mb-2">🔍</div>
             <div class="text-sm font-bold text-slate-300">لا يوجد مشتركون مطابقون</div>
-            <p class="text-xs text-slate-500 mt-1">جرّب تغيير كلمات البحث أو أضف مشتركاً جديداً</p>
+            <p class="text-xs text-slate-500 mt-1">جرّب تغيير كلمات البحث أو الفلتر، أو أضف مشتركاً جديداً</p>
           </div>
         `;
         return;
@@ -181,15 +271,18 @@ export class SubscribersScreen {
       for (const sub of this.subscribers) {
         listEl.appendChild(this.createSubscriberCard(sub));
       }
-    } catch (err: any) {
-      listEl.innerHTML = `<div class="p-4 rounded-xl bg-rose-950/40 border border-rose-800 text-rose-300 text-xs">خطأ: ${escapeHtml(err.message)}</div>`;
+    } catch (err: unknown) {
+      if (seq !== this.loadSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      listEl.innerHTML = `<div class="p-4 rounded-xl bg-rose-950/40 border border-rose-800 text-rose-300 text-xs">خطأ: ${escapeHtml(msg)}</div>`;
     }
   }
 
   private createSubscriberCard(sub: Subscriber): HTMLElement {
     const card = document.createElement('div');
-    card.className =
-      'p-4 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 transition shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs';
+    card.className = `p-4 rounded-2xl bg-slate-900 border ${
+      sub.isArchived ? 'border-amber-800/50 opacity-85' : 'border-slate-800 hover:border-slate-700'
+    } transition shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs`;
 
     const infoCol = document.createElement('div');
     infoCol.className = 'space-y-1.5 flex-1';
@@ -205,7 +298,8 @@ export class SubscribersScreen {
 
     // Amperes badge
     const ampBadge = document.createElement('span');
-    ampBadge.className = 'px-2 py-0.5 rounded-md bg-cyan-950 text-cyan-300 font-bold border border-cyan-800/60';
+    ampBadge.className =
+      'px-2 py-0.5 rounded-md bg-cyan-950 text-cyan-300 font-bold border border-cyan-800/60';
     ampBadge.textContent = `${sub.amperes} أمبير`;
     topRow.appendChild(ampBadge);
 
@@ -214,6 +308,15 @@ export class SubscribersScreen {
     typeBadge.className = 'px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700';
     typeBadge.textContent = sub.lineType;
     topRow.appendChild(typeBadge);
+
+    // Board / Breaker number badge
+    if (sub.boardNumber) {
+      const boardBadge = document.createElement('span');
+      boardBadge.className =
+        'px-2 py-0.5 rounded-md bg-indigo-950/70 text-indigo-300 font-bold border border-indigo-800/60';
+      boardBadge.textContent = `🔌 قاطع: ${sub.boardNumber}`;
+      topRow.appendChild(boardBadge);
+    }
 
     // Status badge
     const statusBadge = document.createElement('span');
@@ -226,6 +329,14 @@ export class SubscribersScreen {
     statusBadge.textContent = sub.lineStatus;
     topRow.appendChild(statusBadge);
 
+    if (sub.isArchived) {
+      const archivedBadge = document.createElement('span');
+      archivedBadge.className =
+        'px-2 py-0.5 rounded-md bg-amber-950/80 text-amber-300 font-bold border border-amber-700/70';
+      archivedBadge.textContent = '📦 مؤرشف';
+      topRow.appendChild(archivedBadge);
+    }
+
     infoCol.appendChild(topRow);
 
     // Address & Phone
@@ -234,11 +345,16 @@ export class SubscribersScreen {
 
     if (sub.phone) {
       const phoneSpan = document.createElement('span');
-      phoneSpan.textContent = `📞 ${sub.phone}`;
+      phoneSpan.textContent = `📞 ${formatPhoneDisplay(sub.phone)}`;
       detailRow.appendChild(phoneSpan);
     }
 
-    const addrParts = [sub.area, sub.neighborhood ? `م ${sub.neighborhood}` : '', sub.alley ? `ز ${sub.alley}` : '', sub.houseNumber ? `دار ${sub.houseNumber}` : ''].filter(Boolean);
+    const addrParts = [
+      sub.area,
+      sub.neighborhood ? `م ${sub.neighborhood}` : '',
+      sub.alley ? `ز ${sub.alley}` : '',
+      sub.houseNumber ? `دار ${sub.houseNumber}` : '',
+    ].filter(Boolean);
     if (addrParts.length > 0) {
       const addrSpan = document.createElement('span');
       addrSpan.textContent = `📍 ${addrParts.join(' / ')}`;
@@ -257,26 +373,58 @@ export class SubscribersScreen {
 
     // Actions
     const actionsRow = document.createElement('div');
-    actionsRow.className = 'flex items-center gap-1.5 self-end sm:self-center shrink-0';
+    actionsRow.className = 'flex items-center gap-1.5 self-end sm:self-center shrink-0 flex-wrap';
 
-    if (sub.phone) {
-      const callBtn = document.createElement('a');
-      callBtn.href = `tel:${sub.phone}`;
-      callBtn.className =
-        'min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 font-bold transition flex items-center gap-1';
-      callBtn.innerHTML = '📞';
-      callBtn.title = 'اتصال';
-      actionsRow.appendChild(callBtn);
+    if (sub.phone && sub.phone.trim()) {
+      const telHref = sanitizeTelHref(sub.phone);
+      if (telHref) {
+        const callBtn = document.createElement('a');
+        callBtn.href = `tel:${telHref}`;
+        callBtn.className =
+          'min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 font-bold transition flex items-center gap-1';
+        callBtn.textContent = '📞';
+        callBtn.title = 'اتصال';
+        actionsRow.appendChild(callBtn);
+      }
 
-      const waBtn = document.createElement('a');
-      const cleanPhone = sub.phone.replace(/^0/, '964').replace(/\D/g, '');
-      waBtn.href = `https://wa.me/${cleanPhone}`;
-      waBtn.target = '_blank';
-      waBtn.className =
-        'min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold transition flex items-center gap-1';
-      waBtn.innerHTML = '💬';
-      waBtn.title = 'واتساب';
-      actionsRow.appendChild(waBtn);
+      const waUrl = buildWhatsAppUrl(
+        sub.phone,
+        `السلام عليكم ${sub.fullName}، معكم ${this.settings?.generatorName || 'إدارة المولدة'}.`
+      );
+      if (waUrl) {
+        const waBtn = document.createElement('a');
+        waBtn.href = waUrl;
+        waBtn.target = '_blank';
+        waBtn.rel = 'noopener noreferrer';
+        waBtn.className =
+          'min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold transition flex items-center gap-1';
+        waBtn.textContent = '💬';
+        waBtn.title = 'واتساب';
+        actionsRow.appendChild(waBtn);
+      }
+    }
+
+    if (sub.isArchived) {
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className =
+        'min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 text-emerald-300 border border-emerald-700/70 font-bold transition cursor-pointer';
+      restoreBtn.textContent = '♻️ استعادة';
+      restoreBtn.addEventListener('click', async () => {
+        const entitlement = await getEntitlement();
+        if (!canPerformMutation(entitlement, 'edit')) {
+          licenseLockModal.show({ entitlement, actionName: 'استعادة مشترك من الأرشيف' });
+          return;
+        }
+        try {
+          await db.archiveSubscriber(sub.id, false);
+          await this.loadSubscribers();
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          alert(`تعذر استعادة المشترك: ${msg}`);
+        }
+      });
+      actionsRow.appendChild(restoreBtn);
     }
 
     const editBtn = document.createElement('button');
@@ -284,22 +432,53 @@ export class SubscribersScreen {
     editBtn.className =
       'min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium transition cursor-pointer';
     editBtn.textContent = 'تعديل';
-    editBtn.addEventListener('click', () => this.openSubscriberModal(sub));
+    editBtn.addEventListener('click', () => {
+      void this.openSubscriberModal(sub);
+    });
     actionsRow.appendChild(editBtn);
 
-    const deleteBtn = document.createElement('button');
-    deleteBtn.type = 'button';
-    deleteBtn.className =
-      'min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-950/60 text-rose-400 border border-slate-700 hover:border-rose-800 font-bold transition cursor-pointer';
-    deleteBtn.innerHTML = '🗑️';
-    deleteBtn.title = 'حذف المشترك';
-    deleteBtn.addEventListener('click', async () => {
-      if (confirm(`هل أنت متأكد من حذف المشترك «${sub.fullName}»؟ سيتم حذف جميع وصولاته نهائياً.`)) {
-        await db.deleteSubscriber(sub.id);
-        await this.loadSubscribers();
-      }
-    });
-    actionsRow.appendChild(deleteBtn);
+    if (!sub.isArchived) {
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className =
+        'min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-950/60 text-rose-400 border border-slate-700 hover:border-rose-800 font-bold transition cursor-pointer';
+      deleteBtn.textContent = '🗑️';
+      deleteBtn.title = 'حذف / أرشفة المشترك';
+      deleteBtn.addEventListener('click', async () => {
+        const entitlement = await getEntitlement();
+        if (!canPerformMutation(entitlement, 'delete')) {
+          licenseLockModal.show({ entitlement, actionName: 'حذف أو أرشفة مشترك' });
+          return;
+        }
+
+        const confirmed = confirm(
+          `هل تريد حذف المشترك «${sub.fullName}»؟\n\nملاحظة مهمة: إذا كان للمشترك قوائم أو فواتير سابقة فسيتم نقله للأرشيف (أرشفة آمنة) بدلاً من الحذف النهائي للحفاظ على التقارير المالية وسجل الديون.`
+        );
+        if (!confirmed) return;
+
+        try {
+          const result = await db.deleteSubscriber(sub.id);
+          await this.loadSubscribers();
+
+          if (result.archived) {
+            const curr = this.settings?.currency || 'د.ع';
+            const debtNote =
+              result.unpaidDebt > 0
+                ? `\n⚠️ تنبيه: تبقى بذمة المشترك ديون غير مسددة بقيمة ${formatIQD(result.unpaidDebt, curr)}.`
+                : '';
+            alert(
+              `تم نقل المشترك «${sub.fullName}» إلى الأرشيف بنجاح حفاظاً على تاريخ الفواتير والتقارير المالية.${debtNote}`
+            );
+          } else if (result.deleted) {
+            alert(`تم حذف المشترك «${sub.fullName}» نهائياً لعدم وجود فواتير مرتبطة به.`);
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          alert(`فشل حذف المشترك: ${msg}`);
+        }
+      });
+      actionsRow.appendChild(deleteBtn);
+    }
 
     card.appendChild(actionsRow);
     return card;
@@ -308,13 +487,15 @@ export class SubscribersScreen {
   private async openSubscriberModal(sub?: Subscriber): Promise<void> {
     this.editingSubscriber = sub || null;
 
-    // Check license / subscription state before allowing new additions
-    if (!sub) {
-      const entitlement = await getEntitlement();
-      if (!entitlement.status.canAddRecords) {
-        licenseLockModal.show({ entitlement, actionName: 'إضافة مشترك جديد' });
-        return;
-      }
+    // Enforce entitlement consistently for both Add and Edit
+    const entitlement = await getEntitlement();
+    const mutationKind = sub ? 'edit' : 'add';
+    if (!canPerformMutation(entitlement, mutationKind)) {
+      licenseLockModal.show({
+        entitlement,
+        actionName: sub ? 'تعديل بيانات مشترك' : 'إضافة مشترك جديد',
+      });
+      return;
     }
 
     this.closeModal();
@@ -362,12 +543,17 @@ export class SubscribersScreen {
         </div>
         <div>
           <label class="block text-slate-300 font-bold mb-1">عدد الأمبيرات <span class="text-rose-400">*</span></label>
-          <input type="number" id="sub-amperes" step="0.5" min="0.5" required value="${sub?.amperes || 1}"
+          <input type="number" id="sub-amperes" min="0.25" max="1000" step="0.25" required value="${sub?.amperes ?? 1}"
             class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 focus:border-cyan-500 focus:outline-none text-sm" />
         </div>
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label class="block text-slate-300 font-bold mb-1">رقم القاطع / البورد</label>
+          <input type="text" id="sub-board" value="${escapeHtml(sub?.boardNumber || '')}" placeholder="مثال: B-12"
+            class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 focus:border-cyan-500 focus:outline-none text-sm" />
+        </div>
         <div>
           <label class="block text-slate-300 font-bold mb-1">نوع الخط</label>
           <select id="sub-line-type" class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 focus:border-cyan-500 focus:outline-none text-sm">
@@ -416,13 +602,15 @@ export class SubscribersScreen {
           class="w-full px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-xs focus:border-cyan-500 focus:outline-none">${escapeHtml(sub?.notes || '')}</textarea>
       </div>
 
+      <div id="sub-form-error" class="hidden p-2.5 rounded-lg bg-rose-950/60 border border-rose-800 text-rose-300 text-[11px]"></div>
+
       <div class="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
         <button type="button" id="modal-cancel-btn"
           class="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer">
           إلغاء
         </button>
-        <button type="submit"
-          class="min-h-[44px] px-6 py-2 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold shadow-lg shadow-cyan-950 transition active:scale-95 cursor-pointer">
+        <button type="submit" id="sub-submit-btn"
+          class="min-h-[44px] px-6 py-2 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold shadow-lg shadow-cyan-950 transition active:scale-95 cursor-pointer disabled:opacity-60">
           ${sub ? 'حفظ التعديلات' : 'إضافة المشترك'}
         </button>
       </div>
@@ -431,55 +619,79 @@ export class SubscribersScreen {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
 
-      const nameVal = (document.getElementById('sub-name') as HTMLInputElement).value;
-      const phoneVal = (document.getElementById('sub-phone') as HTMLInputElement).value;
-      const ampsVal = parseFloat((document.getElementById('sub-amperes') as HTMLInputElement).value);
-      const lineTypeVal = (document.getElementById('sub-line-type') as HTMLSelectElement).value as LineType;
-      const lineStatusVal = (document.getElementById('sub-line-status') as HTMLSelectElement).value as LineStatus;
-      const areaVal = (document.getElementById('sub-area') as HTMLInputElement).value;
-      const neighVal = (document.getElementById('sub-neighborhood') as HTMLInputElement).value;
-      const alleyVal = (document.getElementById('sub-alley') as HTMLInputElement).value;
-      const houseVal = (document.getElementById('sub-house') as HTMLInputElement).value;
-      const notesVal = (document.getElementById('sub-notes') as HTMLTextAreaElement).value;
+      const nameInput = form.querySelector('#sub-name') as HTMLInputElement;
+      const phoneInput = form.querySelector('#sub-phone') as HTMLInputElement;
+      const ampsInput = form.querySelector('#sub-amperes') as HTMLInputElement;
+      const boardInput = form.querySelector('#sub-board') as HTMLInputElement;
+      const lineTypeSelect = form.querySelector('#sub-line-type') as HTMLSelectElement;
+      const lineStatusSelect = form.querySelector('#sub-line-status') as HTMLSelectElement;
+      const areaInput = form.querySelector('#sub-area') as HTMLInputElement;
+      const neighInput = form.querySelector('#sub-neighborhood') as HTMLInputElement;
+      const alleyInput = form.querySelector('#sub-alley') as HTMLInputElement;
+      const houseInput = form.querySelector('#sub-house') as HTMLInputElement;
+      const notesInput = form.querySelector('#sub-notes') as HTMLTextAreaElement;
+      const errorBox = form.querySelector('#sub-form-error') as HTMLElement;
+      const submitBtn = form.querySelector('#sub-submit-btn') as HTMLButtonElement;
+
+      errorBox.classList.add('hidden');
+
+      const nameVal = nameInput.value.trim();
+      if (!nameVal) {
+        errorBox.textContent = 'يرجى إدخال اسم المشترك الكامل.';
+        errorBox.classList.remove('hidden');
+        nameInput.focus();
+        return;
+      }
+
+      const ampsVal = parseFloat(ampsInput.value);
+      if (!Number.isFinite(ampsVal) || ampsVal <= 0 || ampsVal > 1000) {
+        errorBox.textContent =
+          'عدد الأمبيرات غير صحيح — يرجى إدخال قيمة أكبر من 0 وحتى 1000 أمبير (مثال: 0.5 أو 5).';
+        errorBox.classList.remove('hidden');
+        ampsInput.focus();
+        return;
+      }
+
+      const originalBtnText = submitBtn.textContent || 'حفظ';
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'جاري الحفظ…';
 
       try {
+        const payload = {
+          fullName: nameVal,
+          phone: phoneInput.value,
+          amperes: ampsVal,
+          boardNumber: boardInput.value,
+          lineType: lineTypeSelect.value as LineType,
+          lineStatus: lineStatusSelect.value as LineStatus,
+          area: areaInput.value,
+          neighborhood: neighInput.value,
+          alley: alleyInput.value,
+          houseNumber: houseInput.value,
+          notes: notesInput.value,
+        };
+
         if (this.editingSubscriber) {
-          await db.updateSubscriber(this.editingSubscriber.id, {
-            fullName: nameVal,
-            phone: phoneVal,
-            amperes: ampsVal,
-            lineType: lineTypeVal,
-            lineStatus: lineStatusVal,
-            area: areaVal,
-            neighborhood: neighVal,
-            alley: alleyVal,
-            houseNumber: houseVal,
-            notes: notesVal,
-          });
+          await db.updateSubscriber(this.editingSubscriber.id, payload);
         } else {
-          await db.addSubscriber({
-            fullName: nameVal,
-            phone: phoneVal,
-            amperes: ampsVal,
-            lineType: lineTypeVal,
-            lineStatus: lineStatusVal,
-            area: areaVal,
-            neighborhood: neighVal,
-            alley: alleyVal,
-            houseNumber: houseVal,
-            notes: notesVal,
-          });
+          await db.addSubscriber(payload);
         }
 
         this.closeModal();
         await this.loadSubscribers();
-      } catch (err: any) {
-        alert(`فشل الحفظ: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errorBox.textContent = `فشل الحفظ: ${msg}`;
+        errorBox.classList.remove('hidden');
+      } finally {
+        if (submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalBtnText;
+        }
       }
     });
 
-    const cancelBtn = form.querySelector('#modal-cancel-btn');
-    cancelBtn?.addEventListener('click', () => this.closeModal());
+    form.querySelector('#modal-cancel-btn')?.addEventListener('click', () => this.closeModal());
 
     card.appendChild(form);
     this.modalElement.appendChild(card);

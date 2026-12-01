@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { MemoryDbBridge, formatIQD } from '../harness/dbDriver.ts';
+import { MemoryDbBridge } from '../harness/dbDriver.ts';
 
 describe('Tier 4: Scenario 4 - Iraqi Summer Peak (تموز / آب) & Fuel Auditing', () => {
 

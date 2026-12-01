@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { MemoryDbBridge, formatIQD } from '../harness/dbDriver.ts';
+import { MemoryDbBridge } from '../harness/dbDriver.ts';
 import { IRAQI_NAMES, IRAQI_NEIGHBORHOODS, DEFAULT_GENERATOR_CONFIG } from '../harness/iraqiFixtures.ts';
 
 describe('Tier 4: Scenario 1 - Al-Jami\'a Neighborhood 30-Day Launch', () => {

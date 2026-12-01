@@ -45,6 +45,9 @@ describe('Tier 1: Feature Coverage (F21 - F24) - UI, Thermal Printing & Zero-CDN
         return clean;
       };
 
+      for (const route of routes) {
+        assert.equal(resolveRoute(route), route.slice(2));
+      }
       assert.equal(resolveRoute('#/subscribers'), 'subscribers');
       assert.equal(resolveRoute('#/billing'), 'billing');
       assert.equal(resolveRoute('#/expenses'), 'expenses');

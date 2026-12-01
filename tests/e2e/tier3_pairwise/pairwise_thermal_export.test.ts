@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { MemoryDbBridge, formatIQD } from '../harness/dbDriver.ts';
+import { MemoryDbBridge } from '../harness/dbDriver.ts';
 
 describe('Tier 3: Cross-Feature Combinations - Thermal Receipt & CSV Export Pairwise', () => {
 

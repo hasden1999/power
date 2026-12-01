@@ -1,24 +1,43 @@
 /**
  * src/ui/screens/SettingsScreen.ts
- * Settings Screen: Generator profile, subscription/license state, OPFS
- * storage statistics, backup & restore.
+ * Settings Screen: Generator profile, per-line-type pricing, max capacity,
+ * accurate subscription/license status, OPFS storage & snapshot recovery, backup & restore.
  * Mobile-First Vanilla TypeScript
  */
 
 import { db } from '../../db/database.ts';
 import { licenseManager } from '../../license/license.ts';
 import { backupManager, type BackupSnapshot } from '../../backup/backup.ts';
-import { getEntitlement, type Entitlement } from '../../services/entitlementService.ts';
+import {
+  entitlementLockMessage,
+  getEntitlement,
+  type Entitlement,
+} from '../../services/entitlementService.ts';
 import { authService } from '../../services/authService.ts';
-import { APP_CONFIG } from '../../config/app-config.ts';
+import { APP_CONFIG, getDefaultPlatformConfig } from '../../config/app-config.ts';
 import { escapeHtml } from '../../utils/security.ts';
-import type { AppSettings, LicenseStatus, Tenant, TenantPlan, TenantStatus } from '../../types/index.ts';
+import {
+  buildWhatsAppUrl,
+  formatIQD,
+  formatNumberAr,
+  formatPhoneDisplay,
+  sanitizeTelHref,
+} from '../../utils/money.ts';
+import type {
+  AppSettings,
+  LicenseStatus,
+  LinePrices,
+  PlatformConfig,
+  Tenant,
+  TenantPlan,
+  TenantStatus,
+} from '../../types/index.ts';
 
 const PLAN_LABELS: Record<TenantPlan, string> = {
-  trial: 'فترة تجريبية',
-  monthly: 'اشتراك شهري',
-  yearly: 'اشتراك سنوي',
-  lifetime: 'ترخيص دائمي (مدى الحياة)',
+  trial: 'تجريبي',
+  monthly: 'شهري',
+  yearly: 'سنوي',
+  lifetime: 'دائمي ♾️',
 };
 
 const STATUS_LABELS: Record<TenantStatus, string> = {
@@ -35,12 +54,19 @@ function normalizePhone(value: string): string {
   return digits;
 }
 
+function errorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return String(err || 'خطأ غير متوقع');
+}
+
 export class SettingsScreen {
   private container: HTMLElement;
   private settings: AppSettings | null = null;
   private entitlement: Entitlement | null = null;
   private licenseStatus: LicenseStatus | null = null;
   private tenant: Tenant | null = null;
+  private linePrices: LinePrices | null = null;
+  private platformCfg: PlatformConfig = getDefaultPlatformConfig();
   private snapshots: BackupSnapshot[] = [];
 
   constructor(container: HTMLElement) {
@@ -48,16 +74,26 @@ export class SettingsScreen {
   }
 
   public async render(): Promise<void> {
-    this.container.innerHTML = '<div class="text-center py-8 text-slate-400 text-xs">جاري تحميل الإعدادات...</div>';
+    this.container.innerHTML =
+      '<div class="text-center py-8 text-slate-400 text-xs">جاري تحميل الإعدادات...</div>';
 
-    this.settings = await db.getSettings();
-    this.entitlement = await getEntitlement();
-    this.licenseStatus = this.entitlement.status;
-    this.tenant = this.entitlement.tenant;
-    this.snapshots = await backupManager.listOpfsSnapshots();
-    const storageEst = await db.getStorageEstimate();
+    const [settings, entitlement, linePrices, platformCfg, snapshots, storageEst] = await Promise.all([
+      db.getSettings(),
+      getEntitlement(),
+      db.getTenantLinePrices(),
+      db.getPlatformConfig().catch(() => getDefaultPlatformConfig()),
+      backupManager.listOpfsSnapshots(),
+      db.getStorageEstimate(),
+    ]);
 
-    const settings = this.settings;
+    this.settings = settings;
+    this.entitlement = entitlement;
+    this.licenseStatus = entitlement.status;
+    this.tenant = entitlement.tenant;
+    this.linePrices = linePrices;
+    this.platformCfg = platformCfg;
+    this.snapshots = snapshots;
+
     const status = this.licenseStatus;
     const tenant = this.tenant;
 
@@ -68,77 +104,118 @@ export class SettingsScreen {
     // 1. Header
     const header = document.createElement('div');
     header.innerHTML = `
-      <h2 class="text-xl font-black text-white flex items-center gap-2">⚙️ إعدادات المنظومة والترخيص</h2>
-      <p class="text-xs text-slate-400">تخصيص بيانات المولدة، حالة الاشتراك، والنسخ الاحتياطي الدائم</p>
+      <h2 class="text-xl font-black text-white flex items-center gap-2">⚙️ إعدادات المولدة والاشتراك</h2>
+      <p class="text-xs text-slate-400">تخصيص بيانات المولدة، أسعار الخطوط، حالة الاشتراك، والنسخ الاحتياطي</p>
     `;
     root.appendChild(header);
 
-    // 2. Subscription & License Card
+    // 2. Subscription & License Card (Accurate across all plans & sources)
     const licCard = document.createElement('section');
     licCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
 
-    const source = this.entitlement?.source || 'expired';
-    const daysLeft = status.trialDaysRemaining;
-    const expiryDate = status.licenseExpiryDate;
+    const source = entitlement.source;
+    const daysLeft = entitlement.daysRemaining;
+    const expiryDate = status.licenseExpiryDate || tenant?.expiresAt || null;
 
     const isLifetime =
-      (source === 'license' && !expiryDate) ||
-      (tenant && new Date(tenant.expiresAt).getFullYear() > 2090) ||
-      (tenant?.plan === 'lifetime');
+      tenant?.plan === 'lifetime' ||
+      (source === 'license' && !status.licenseExpiryDate) ||
+      (expiryDate ? new Date(expiryDate).getFullYear() > 2090 : false);
+
+    const exactPlanLabel = isLifetime
+      ? 'دائمي ♾️'
+      : tenant?.plan
+        ? PLAN_LABELS[tenant.plan] || tenant.plan
+        : source === 'trial'
+          ? 'تجريبي'
+          : 'مفعّل';
 
     const sourceMeta =
-      source === 'license'
+      source === 'blocked'
         ? {
-            title: isLifetime ? '👑 رخصة المنظومة: تفعيل دائمي (مدى الحياة)' : '🛡️ رخصة المنظومة: اشتراك سنوي مفعّل',
-            badge: isLifetime ? 'نسخة دائمية مرخصة' : 'اشتراك سنوي ساري',
-            badgeClass: 'bg-emerald-950 text-emerald-300 border border-emerald-700/60',
-            tone: 'text-emerald-400',
+            title: '🚫 حساب المولدة موقوف مؤقتاً',
+            badge: 'موقوف إدارياً',
+            badgeClass: 'bg-rose-950 text-rose-300 border border-rose-700/70',
+            tone: 'text-rose-400',
           }
-        : source === 'subscription'
+        : source === 'clock_tampered'
           ? {
-              title: isLifetime ? '👑 اشتراك المنصة: ترخيص دائمي' : '✅ اشتراك المنصة: ساري (سنوي)',
-              badge: isLifetime ? 'دائمي' : daysLeft > 0 ? `متبقي ${daysLeft} يوماً` : 'ساري',
-              badgeClass: 'bg-emerald-950 text-emerald-300 border border-emerald-700/60',
-              tone: 'text-emerald-400',
+              title: '⏰ تنبيه: تم اكتشاف تلاعب بوقت الجهاز',
+              badge: 'تاريخ الجهاز غير صحيح',
+              badgeClass: 'bg-amber-950 text-amber-300 border border-amber-700/70',
+              tone: 'text-amber-400',
             }
-          : source === 'trial'
+          : source === 'license'
             ? {
-                title: '⏳ رخصة المنظومة: فترة تجريبية مجانية',
-                badge: daysLeft > 0 ? `متبقي ${daysLeft} يوماً` : 'انتهت الفترة التجريبية',
-                badgeClass:
-                  daysLeft > 0
-                    ? 'bg-amber-950 text-amber-300 border border-amber-700/60'
-                    : 'bg-rose-950 text-rose-300 border border-rose-700/60',
-                tone: daysLeft > 0 ? 'text-amber-400' : 'text-rose-400',
+                title: isLifetime
+                  ? '👑 رخصة المنظومة: ترخيص دائمي (مدى الحياة)'
+                  : `🛡️ رخصة المنظومة: اشتراك ${exactPlanLabel} مفعّل`,
+                badge: isLifetime
+                  ? 'مدى الحياة ♾️'
+                  : `ساري • متبقي ${formatNumberAr(daysLeft)} يوماً`,
+                badgeClass: isLifetime
+                  ? 'bg-amber-950 text-amber-300 border border-amber-600/60'
+                  : 'bg-emerald-950 text-emerald-300 border border-emerald-700/60',
+                tone: isLifetime ? 'text-amber-300' : 'text-emerald-400',
               }
-            : source === 'blocked'
+            : source === 'tenant_plan'
               ? {
-                  title: '⛔ حساب المولدة: موقوف من إدارة المنصة',
-                  badge: 'موقوف',
-                  badgeClass: 'bg-rose-950 text-rose-300 border border-rose-700/60',
-                  tone: 'text-rose-400',
+                  title: isLifetime
+                    ? '👑 اشتراك المنصة: ترخيص دائمي (مدى الحياة)'
+                    : `✅ اشتراك المنصة: ${exactPlanLabel} ساري`,
+                  badge: isLifetime
+                    ? 'مدى الحياة ♾️'
+                    : daysLeft > 0
+                      ? `متبقي ${formatNumberAr(daysLeft)} يوماً`
+                      : 'ساري',
+                  badgeClass: isLifetime
+                    ? 'bg-amber-950 text-amber-300 border border-amber-600/60'
+                    : 'bg-emerald-950 text-emerald-300 border border-emerald-700/60',
+                  tone: isLifetime ? 'text-amber-300' : 'text-emerald-400',
                 }
-              : {
-                  title: '⌛ رخصة المنظومة: منتهية الصلاحية',
-                  badge: 'انتهى الاشتراك',
-                  badgeClass: 'bg-rose-950 text-rose-300 border border-rose-700/60',
-                  tone: 'text-rose-400',
-                };
+              : source === 'trial'
+                ? {
+                    title: '⏳ رخصة المنظومة: فترة تجريبية مجانية',
+                    badge:
+                      daysLeft > 0
+                        ? `تجريبي • متبقي ${formatNumberAr(daysLeft)} يوماً`
+                        : 'انتهت الفترة التجريبية',
+                    badgeClass:
+                      daysLeft > 0
+                        ? 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                        : 'bg-rose-950 text-rose-300 border border-rose-700/60',
+                    tone: daysLeft > 0 ? 'text-amber-400' : 'text-rose-400',
+                  }
+                : {
+                    title: '🔒 رخصة المنظومة: منتهية الصلاحية',
+                    badge: 'انتهى الاشتراك',
+                    badgeClass: 'bg-rose-950 text-rose-300 border border-rose-700/60',
+                    tone: 'text-rose-400',
+                  };
 
     const description =
-      source === 'license'
-        ? (isLifetime
-            ? `المنظومة مرخصة بـ <strong>ترخيص دائمي (مدى الحياة)</strong> لصالح <strong>${escapeHtml(status.generatorName || settings.generatorName)}</strong> بدون أي رسوم تجديد دورية. تعمل أوفلاين 100%.`
-            : `المنظومة مفعّلة بـ <strong>اشتراك سنوي</strong> ساري حتى <strong>${escapeHtml(this.formatDate(expiryDate))}</strong> لصالح <strong>${escapeHtml(status.generatorName || settings.generatorName)}</strong>. تعمل أوفلاين 100%.`)
-        : source === 'subscription'
-          ? (isLifetime
-              ? `اشتراك هذه المولدة <strong>دائمي مدى الحياة</strong> في المنظومة.`
-              : `اشتراك هذه المولدة ساري حتى <strong>${escapeHtml(this.formatDate(expiryDate))}</strong>. يمكنك إضافة المشتركين وإصدار القوائم وتسجيل المصاريف بشكل طبيعي.`)
-          : source === 'trial'
-            ? `أنت في فترة التجربة المجانية بكامل المزايا. عند انتهاء الفترة يمكنك الاستعراض والطباعة والتصدير، لكن إضافة سجلات جديدة تتوقف حتى إدخال كود ترخيص أو تجديد الاشتراك (سنوي أو دائمي).`
-            : source === 'blocked'
-              ? 'تم إيقاف حساب هذه المولدة من قبل إدارة المنصة. جميع بياناتك محفوظة ويمكنك استعراضها وتصديرها، لكن إضافة سجلات جديدة غير متاحة حتى يُعاد التفعيل.'
-              : 'انتهى اشتراك هذه المولدة. جميع بياناتك محفوظة ويمكنك استعراضها وطباعتها وتصديرها، لكن إضافة سجلات جديدة متوقفة حتى إدخال كود ترخيص (سنوي أو دائمي).';
+      source === 'blocked' || source === 'clock_tampered' || source === 'expired'
+        ? escapeHtml(entitlementLockMessage(entitlement))
+        : source === 'license'
+          ? isLifetime
+            ? `المنظومة مرخصة بـ <strong>ترخيص دائمي (مدى الحياة ♾️)</strong> لصالح <strong>${escapeHtml(status.generatorName || settings.generatorName)}</strong> بدون أي رسوم تجديد دورية. تعمل أوفلاين 100%.`
+            : `المنظومة مفعّلة بـ <strong>اشتراك ${escapeHtml(exactPlanLabel)}</strong> ساري حتى <strong>${escapeHtml(this.formatDate(expiryDate))}</strong> لصالح <strong>${escapeHtml(status.generatorName || settings.generatorName)}</strong>. تعمل أوفلاين 100%.`
+          : source === 'tenant_plan'
+            ? isLifetime
+              ? `اشتراك هذه المولدة <strong>دائمي مدى الحياة ♾️</strong> في المنظومة.`
+              : `اشتراك هذه المولدة (<strong>${escapeHtml(exactPlanLabel)}</strong>) ساري حتى <strong>${escapeHtml(this.formatDate(expiryDate))}</strong>. يمكنك إضافة المشتركين وإصدار القوائم وتسجيل المصاريف بشكل طبيعي.`
+            : `أنت في الفترة التجريبية المجانية بكامل المزايا (متبقي <strong>${formatNumberAr(daysLeft)}</strong> يوماً). عند انتهاء الفترة يمكنك الاستعراض وتسديد الديون السابقة وطباعة الوصولات، بينما تتوقف الإضافات الجديدة لحين التفعيل.`;
+
+    const remainingDisplay =
+      source === 'blocked'
+        ? 'موقوف مؤقتاً'
+        : source === 'clock_tampered'
+          ? 'تحقق من ساعة الجهاز'
+          : isLifetime
+            ? 'مدى الحياة ♾️'
+            : daysLeft > 0
+              ? `${formatNumberAr(daysLeft)} يوماً`
+              : 'منتهي الصلاحية';
 
     const tenantInfo = tenant
       ? `
@@ -149,15 +226,15 @@ export class SettingsScreen {
           </div>
           <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
             <span class="text-slate-400 block text-[10px]">الخطة / الحالة</span>
-            <span class="font-bold ${sourceMeta.tone}">${escapeHtml(isLifetime ? 'ترخيص دائمي' : (PLAN_LABELS[tenant.plan] || tenant.plan))} • ${escapeHtml(STATUS_LABELS[tenant.status] || tenant.status)}</span>
+            <span class="font-bold ${sourceMeta.tone}">${escapeHtml(exactPlanLabel)} • ${escapeHtml(STATUS_LABELS[tenant.status] || tenant.status)}</span>
           </div>
           <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
             <span class="text-slate-400 block text-[10px]">تاريخ انتهاء الاشتراك</span>
-            <span class="font-bold text-slate-200">${escapeHtml(isLifetime ? 'مدى الحياة (دائم)' : this.formatDate(tenant.expiresAt))}</span>
+            <span class="font-bold text-slate-200">${escapeHtml(isLifetime ? 'مدى الحياة ♾️' : this.formatDate(expiryDate))}</span>
           </div>
           <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-            <span class="text-slate-400 block text-[10px]">المتبقي</span>
-            <span class="font-bold ${sourceMeta.tone}">${escapeHtml(isLifetime ? 'ساري دائماً ♾️' : this.remainingLabel(tenant.expiresAt))}</span>
+            <span class="text-slate-400 block text-[10px]">المدة المتبقية</span>
+            <span class="font-bold ${sourceMeta.tone}">${escapeHtml(remainingDisplay)}</span>
           </div>
         </div>
       `
@@ -167,17 +244,40 @@ export class SettingsScreen {
     const ownerName = tenant?.ownerName || 'صاحب المولدة';
     const ownerPhone = tenant?.phone || settings.ownerPhone || '';
     const waText = `السلام عليكم ورحمة الله،
-أود تفعيل / تجديد ترخيص منظومة أمبيرجي لإدارة المولدات:
+أود تفعيل / تجديد ترخيص منظومة ${platformCfg.shortName}:
 • اسم المولدة: ${genName}
-• صاحب المولدة: ${ownerName}
-${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع التفعيل المطلوب: (سنوي / دائمي)`;
+• صاحب المولدة: ${ownerName}${ownerPhone ? `\n• رقم الهاتف: ${ownerPhone}` : ''}
+• الباقة المطلوبة: (شهري / سنوي / دائمي)`;
 
-    const whatsappUrl = `https://wa.me/${APP_CONFIG.support.whatsapp}?text=${encodeURIComponent(waText)}`;
-    const phoneUrl = `tel:${APP_CONFIG.support.phone}`;
+    const whatsappUrl = buildWhatsAppUrl(
+      platformCfg.supportWhatsapp || platformCfg.supportPhone,
+      waText
+    );
+    const telHref = sanitizeTelHref(platformCfg.supportPhone);
+    const phoneDisplay = formatPhoneDisplay(platformCfg.supportPhone);
+
+    const supportButtonsHtml = [
+      whatsappUrl
+        ? `<a href="${escapeHtml(whatsappUrl)}" target="_blank" rel="noopener noreferrer"
+            class="flex-1 min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5 no-underline cursor-pointer">
+            <span class="text-base">💬</span>
+            <span>مراسلة واتساب (رسالة جاهزة)</span>
+          </a>`
+        : '',
+      telHref
+        ? `<a href="tel:${escapeHtml(telHref)}"
+            class="min-h-[44px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-600 text-white font-bold text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5 no-underline cursor-pointer">
+            <span class="text-base">📞</span>
+            <span>اتصال مباشر (${escapeHtml(phoneDisplay || telHref)})</span>
+          </a>`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('');
 
     licCard.innerHTML = `
       <div class="flex items-center justify-between gap-2 flex-wrap">
-        <h3 class="text-sm font-black text-white flex items-center gap-2">${sourceMeta.title}</h3>
+        <h3 class="text-sm font-black text-white flex items-center gap-2">${escapeHtml(sourceMeta.title)}</h3>
         <span class="px-2.5 py-1 rounded-full text-[11px] font-black ${sourceMeta.badgeClass}">
           ${escapeHtml(sourceMeta.badge)}
         </span>
@@ -186,39 +286,36 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
       <p class="text-slate-300 leading-relaxed">${description}</p>
       ${tenantInfo}
 
-      <!-- Contact Support & WhatsApp Renewal Card -->
-      <div class="p-3.5 rounded-2xl bg-gradient-to-r from-cyan-950/70 to-slate-800/90 border border-cyan-800/70 space-y-2.5">
+      <!-- Contact Support & Dynamic Plans Card -->
+      <div class="p-3.5 rounded-2xl bg-gradient-to-r from-cyan-950/70 to-slate-800/90 border border-cyan-800/70 space-y-3">
         <div class="flex items-center justify-between gap-2 flex-wrap">
           <div class="flex items-center gap-2">
             <span class="text-xl">⚡</span>
             <div>
-              <span class="font-bold text-white block text-xs">طلب كود تفعيل المنظومة (سنوي أو دائمي)</span>
-              <span class="text-[11px] text-slate-300">للحصول على كود ترخيص أو التجديد، تواصل مع صاحب ومطور التطبيق:</span>
+              <span class="font-bold text-white block text-xs">تفعيل أو تجديد الاشتراك لدى ${escapeHtml(platformCfg.supportName)}</span>
+              <span class="text-[11px] text-slate-300">
+                الشهري: <strong class="text-emerald-300">${escapeHtml(formatIQD(platformCfg.monthlyPrice))}</strong> •
+                السنوي: <strong class="text-cyan-300">${escapeHtml(formatIQD(platformCfg.yearlyPrice))}</strong> •
+                الدائمي: <strong class="text-amber-300">${escapeHtml(formatIQD(platformCfg.lifetimePrice))}</strong>
+              </span>
             </div>
           </div>
-          <span class="text-[11px] font-mono text-cyan-300 font-bold bg-slate-900/90 px-2.5 py-1 rounded-lg border border-slate-700">
-            ${escapeHtml(APP_CONFIG.support.phone)}
-          </span>
+          ${
+            phoneDisplay
+              ? `<span class="text-[11px] font-mono text-cyan-300 font-bold bg-slate-900/90 px-2.5 py-1 rounded-lg border border-slate-700">
+                  ${escapeHtml(phoneDisplay)}
+                </span>`
+              : ''
+          }
         </div>
 
-        <div class="flex flex-col sm:flex-row gap-2 pt-1">
-          <a href="${whatsappUrl}" target="_blank" rel="noopener noreferrer"
-            class="flex-1 min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5 no-underline cursor-pointer">
-            <span class="text-base">💬</span>
-            <span>مراسلة واتساب (رسالة تفعيل جاهزة)</span>
-          </a>
-          <a href="${phoneUrl}"
-            class="min-h-[44px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-600 text-white font-bold text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5 no-underline cursor-pointer">
-            <span class="text-base">📞</span>
-            <span>اتصال مباشر (${escapeHtml(APP_CONFIG.support.phone)})</span>
-          </a>
-        </div>
+        ${supportButtonsHtml ? `<div class="flex flex-col sm:flex-row gap-2 pt-1">${supportButtonsHtml}</div>` : ''}
       </div>
 
       <div class="space-y-2 pt-3 border-t border-slate-800">
-        <label class="block text-slate-400 font-bold">تفعيل أو استبدال كود الترخيص الرقمي:</label>
+        <label for="license-key-input" class="block text-slate-400 font-bold">تفعيل أو استبدال كود الترخيص الرقمي:</label>
         <div class="flex flex-col sm:flex-row gap-2">
-          <input type="text" id="license-key-input" placeholder="AMPEREJI-..." value="${escapeHtml(settings.licenseKey || '')}"
+          <input type="text" id="license-key-input" placeholder="AMPEREJI-..." value="${escapeHtml(tenant?.licenseKey || settings.licenseKey || '')}"
             class="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-slate-100 font-mono focus:border-cyan-500 focus:outline-none" />
           <button type="button" id="activate-license-btn"
             class="min-h-[44px] px-5 py-2 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold text-xs shadow-md transition active:scale-95 cursor-pointer">
@@ -230,42 +327,73 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
     `;
     root.appendChild(licCard);
 
-    // 3. Generator Profile Settings
+    // 3. Generator Profile, Per-Line Pricing & Max Capacity
     const profileCard = document.createElement('section');
     profileCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
     profileCard.innerHTML = `
-      <h3 class="text-sm font-black text-white flex items-center gap-2">🏭 بيانات المولدة والتسعيرة</h3>
-      <form id="settings-form" class="space-y-3">
+      <div>
+        <h3 class="text-sm font-black text-white flex items-center gap-2">🏭 بيانات المولدة والتسعيرة حسب نوع الخط</h3>
+        <p class="text-[11px] text-slate-400 mt-0.5">تُستخدم هذه الأسعار تلقائياً عند توليد قوائم الجباية الشهرية لكل نوع خط</p>
+      </div>
+
+      <form id="settings-form" class="space-y-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label class="block text-slate-300 font-bold mb-1">اسم المولدة (يظهر على الوصولات)</label>
-            <input type="text" id="set-gen-name" required value="${escapeHtml(settings.generatorName)}"
+            <label for="set-gen-name" class="block text-slate-300 font-bold mb-1">اسم المولدة (يظهر على الوصولات)</label>
+            <input type="text" id="set-gen-name" required maxlength="120" value="${escapeHtml(tenant?.name || settings.generatorName)}"
               class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-sm focus:border-cyan-500 focus:outline-none" />
           </div>
           <div>
-            <label class="block text-slate-300 font-bold mb-1">رقم هاتف المولدة</label>
-            <input type="tel" id="set-phone" value="${escapeHtml(settings.ownerPhone)}" placeholder="077XXXXXXXX"
-              class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-sm focus:border-cyan-500 focus:outline-none" />
+            <label for="set-phone" class="block text-slate-300 font-bold mb-1">رقم هاتف المولدة</label>
+            <input type="tel" id="set-phone" maxlength="25" value="${escapeHtml(tenant?.phone || settings.ownerPhone)}" placeholder="077XXXXXXXX"
+              class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-sm font-mono focus:border-cyan-500 focus:outline-none" />
           </div>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label class="block text-slate-300 font-bold mb-1">سعر الأمبير الافتراضي (د.ع)</label>
-            <input type="number" id="set-price" min="1000" step="250" required value="${escapeHtml(settings.defaultAmperePrice)}"
+            <label for="set-max-capacity" class="block text-slate-300 font-bold mb-1">سعة المولدة القصوى (أمبير)</label>
+            <input type="number" id="set-max-capacity" min="0" max="50000" step="10" value="${escapeHtml(tenant?.maxCapacityAmperes ?? 0)}"
               class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-sm focus:border-cyan-500 focus:outline-none" />
+            <p class="text-[10px] text-slate-500 mt-1">اتركه 0 لعدم تفعيل تنبيه نسبة الحمل في التقارير.</p>
           </div>
           <div>
-            <label class="block text-slate-300 font-bold mb-1">عملة النظام</label>
-            <input type="text" id="set-currency" required value="${escapeHtml(settings.currency)}"
+            <label for="set-currency" class="block text-slate-300 font-bold mb-1">عملة النظام</label>
+            <input type="text" id="set-currency" required maxlength="15" value="${escapeHtml(tenant?.currency || settings.currency)}"
               class="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-100 text-sm focus:border-cyan-500 focus:outline-none" />
           </div>
         </div>
 
-        <div class="flex justify-end pt-2">
-          <button type="submit"
-            class="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold shadow-md transition active:scale-95 cursor-pointer">
-            حفظ البيانات الأساسية
+        <div class="p-4 rounded-2xl bg-slate-800/50 border border-slate-700/60 space-y-3">
+          <div class="font-bold text-cyan-300">⚡ أسعار الأمبير الافتراضية لكل نوع خط (${escapeHtml(tenant?.currency || settings.currency)})</div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <label for="set-price-normal" class="block text-slate-300 font-bold mb-1">خط عادي</label>
+              <input type="number" id="set-price-normal" min="250" step="250" required value="${escapeHtml(linePrices['عادي'])}"
+                class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-100 text-sm font-bold focus:border-cyan-500 focus:outline-none" />
+            </div>
+            <div>
+              <label for="set-price-gold" class="block text-amber-300 font-bold mb-1">خط ذهبي ✨</label>
+              <input type="number" id="set-price-gold" min="250" step="250" required value="${escapeHtml(linePrices['ذهبي'])}"
+                class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-amber-300 text-sm font-bold focus:border-amber-500 focus:outline-none" />
+            </div>
+            <div>
+              <label for="set-price-night" class="block text-indigo-300 font-bold mb-1">خط ليلي 🌙</label>
+              <input type="number" id="set-price-night" min="250" step="250" required value="${escapeHtml(linePrices['ليلي'])}"
+                class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-indigo-300 text-sm font-bold focus:border-indigo-500 focus:outline-none" />
+            </div>
+            <div>
+              <label for="set-price-morning" class="block text-sky-300 font-bold mb-1">خط صباحي ☀️</label>
+              <input type="number" id="set-price-morning" min="250" step="250" required value="${escapeHtml(linePrices['صباحي'])}"
+                class="w-full min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sky-300 text-sm font-bold focus:border-sky-500 focus:outline-none" />
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end pt-1">
+          <button type="submit" id="save-profile-btn"
+            class="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold shadow-md transition active:scale-95 cursor-pointer disabled:opacity-60">
+            💾 حفظ البيانات والأسعار
           </button>
         </div>
       </form>
@@ -320,43 +448,53 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
     `;
     root.appendChild(storageCard);
 
-    // 5. Backup & Restore Section
+    // 5. Backup, Restore & OPFS Rotating Snapshots Recovery
     const backupCard = document.createElement('section');
     backupCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
     backupCard.innerHTML = `
       <div>
         <h3 class="text-sm font-black text-white flex items-center gap-2">🔄 النسخ الاحتياطي والاستعادة</h3>
-        <p class="text-slate-400 text-[11px] mt-0.5">احفظ ملف قاعدة بيانات SQLite على هاتفك أو استعد بياناتك السابقة</p>
+        <p class="text-slate-400 text-[11px] mt-0.5">احفظ ملف قاعدة بيانات SQLite على هاتفك أو استعد من لقطات OPFS التلقائية</p>
         <p class="text-slate-500 text-[11px] mt-1">آخر تصدير خارجي: ${escapeHtml(this.formatDate(settings.lastExternalExport, 'لم يتم بعد'))}</p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-3 pt-1">
+      <div class="flex flex-wrap items-center gap-2.5 pt-1">
         <button type="button" id="export-backup-btn"
-          class="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold text-xs shadow-lg transition active:scale-95 cursor-pointer flex items-center gap-2">
+          class="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#0E7490] hover:bg-cyan-600 text-white font-bold text-xs shadow-lg transition active:scale-95 cursor-pointer flex items-center gap-2">
           📥 تصدير نسخة احتياطية (.sqlite)
         </button>
 
-        <label class="min-h-[48px] px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs shadow transition active:scale-95 cursor-pointer flex items-center gap-2">
+        <label class="min-h-[46px] px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs shadow transition active:scale-95 cursor-pointer flex items-center gap-2">
           <span>📤 استعادة من ملف SQLite</span>
           <input type="file" id="restore-file-input" accept=".sqlite,.db,.sqlite3" class="hidden" />
         </label>
+
+        <button type="button" id="manual-snapshot-btn"
+          class="min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 font-bold text-xs shadow transition active:scale-95 cursor-pointer flex items-center gap-2">
+          📸 أخذ لقطة فورية
+        </button>
       </div>
 
-      <!-- Recent Internal Snapshots -->
+      <!-- Recent Internal OPFS Snapshots with Restore -->
       <div class="space-y-2 pt-3 border-t border-slate-800">
-        <h4 class="font-bold text-slate-300">اللقطات الداخلية المحفوظة تلقائياً في OPFS (آخر ${this.snapshots.length} نسخ):</h4>
+        <h4 class="font-bold text-slate-300">اللقطات الداخلية المحفوظة في OPFS (آخر ${formatNumberAr(this.snapshots.length)} نسخ):</h4>
         ${
           this.snapshots.length === 0
-            ? '<div class="text-slate-500 text-[11px]">لا توجد لقطات محفوظة بعد (تنشأ تلقائياً كل 50 تعديلاً).</div>'
+            ? '<div class="text-slate-500 text-[11px]">لا توجد لقطات محفوظة بعد (تُنشأ تلقائياً كل 50 تعديلاً أو بالضغط على «📸 أخذ لقطة فورية»).</div>'
             : `
-            <div class="space-y-1.5 max-h-48 overflow-y-auto">
+            <div class="space-y-2 max-h-56 overflow-y-auto">
               ${this.snapshots
                 .map(
                   (s) => `
-                <div class="p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/50 flex items-center justify-between text-[11px]">
-                  <span class="font-mono text-cyan-300">${escapeHtml(s.name)}</span>
-                  <span class="text-slate-400">${escapeHtml(s.dateStr)}</span>
-                  <span class="text-slate-500">${(s.sizeBytes / 1024).toFixed(1)} KB</span>
+                <div class="p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                  <div class="space-y-0.5">
+                    <div class="font-mono text-cyan-300 font-semibold break-all">${escapeHtml(s.name)}</div>
+                    <div class="text-slate-400">${escapeHtml(s.dateStr)} • <span class="text-slate-500">${(s.sizeBytes / 1024).toFixed(1)} KB</span></div>
+                  </div>
+                  <button type="button" data-restore-snapshot="${escapeHtml(s.name)}"
+                    class="min-h-[36px] px-3 py-1 rounded-lg bg-amber-950/70 hover:bg-amber-900 text-amber-300 border border-amber-700/60 font-bold cursor-pointer shrink-0">
+                    ♻️ استعادة
+                  </button>
                 </div>
               `
                 )
@@ -368,108 +506,174 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
     `;
     root.appendChild(backupCard);
 
-    // 6. Security & Session Management (تسجيل الخروج وإدارة الجلسة)
+    // 6. Admin Session & Logout Card — ONLY rendered when an authenticated session exists (H-3)
     const session = authService.getSession();
-    const isSuperAdmin = authService.isSuperAdmin();
+    if (session !== null) {
+      const isSuperAdmin = session.role === 'super_admin';
+      const sessionRoleLabel = isSuperAdmin
+        ? `مدير المنصة (${escapeHtml(session.username)})`
+        : `مستخدم مسجل (${escapeHtml(session.username)})`;
 
-    const sessionRoleLabel = isSuperAdmin
-      ? `مدير المنصة (${escapeHtml(session?.username || 'admin')})`
-      : session?.role === 'tenant_owner'
-        ? `صاحب المولدة (${escapeHtml(session.username)})`
-        : `صاحب المولدة (${escapeHtml(tenant?.ownerName || 'المشغل المعتمد')})`;
+      const sessionTypeBadge = isSuperAdmin
+        ? '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-purple-950 text-purple-300 border border-purple-800/60">مدير عام 🛡️</span>'
+        : '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-cyan-950 text-cyan-300 border border-cyan-800/60">جلسة نشطة</span>';
 
-    const sessionTypeBadge = isSuperAdmin
-      ? '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-purple-950 text-purple-300 border border-purple-800/60">مدير عام 🛡️</span>'
-      : '<span class="px-2.5 py-1 rounded-full text-[11px] font-black bg-cyan-950 text-cyan-300 border border-cyan-800/60">جلسة تشغيل نشطة ⚡</span>';
-
-    const securityCard = document.createElement('section');
-    securityCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
-    securityCard.innerHTML = `
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <div>
-          <h3 class="text-sm font-black text-white flex items-center gap-2">🔐 الأمان وإدارة الجلسة</h3>
-          <p class="text-slate-400 text-[11px] mt-0.5">التحكم في جلسة الاستخدام الحالية وقفل المنظومة</p>
+      const securityCard = document.createElement('section');
+      securityCard.className = 'p-5 rounded-3xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 text-xs';
+      securityCard.innerHTML = `
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h3 class="text-sm font-black text-white flex items-center gap-2">🔐 جلسة الإدارة النشطة</h3>
+            <p class="text-slate-400 text-[11px] mt-0.5">إنهاء جلسة الإدارة والعودة لوضع التشغيل القياسي للمولدة</p>
+          </div>
+          ${sessionTypeBadge}
         </div>
-        ${sessionTypeBadge}
-      </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-        <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-          <span class="text-slate-400 block text-[10px]">المستخدم الحالي</span>
-          <span class="font-bold text-white">${sessionRoleLabel}</span>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+          <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+            <span class="text-slate-400 block text-[10px]">المستخدم الحالي</span>
+            <span class="font-bold text-white">${sessionRoleLabel}</span>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
+            <span class="text-slate-400 block text-[10px]">المولدة النشطة</span>
+            <span class="font-bold text-cyan-300">${escapeHtml(tenant?.name || settings.generatorName)}</span>
+          </div>
         </div>
-        <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700/60">
-          <span class="text-slate-400 block text-[10px]">المولدة النشطة</span>
-          <span class="font-bold text-cyan-300">${escapeHtml(tenant?.name || settings.generatorName)}</span>
-        </div>
-      </div>
 
-      <div class="pt-3 border-t border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <div>
-          <h4 class="font-bold text-slate-200">تسجيل الخروج من المنظومة</h4>
-          <p class="text-slate-400 text-[11px] mt-0.5">
-            إنهاء الجلسة الحالية وقفل لوحة التحكم للتبديل بين الحسابات أو منع الوصول غير المصرح به
-          </p>
+        <div class="pt-3 border-t border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          <div>
+            <h4 class="font-bold text-slate-200">تسجيل الخروج من جلسة الإدارة</h4>
+            <p class="text-slate-400 text-[11px] mt-0.5">
+              سيتم إنهاء جلسة الإدارة وإعادة المولدة الأصلية إذا كنت في وضع المعاينة
+            </p>
+          </div>
+          <button type="button" id="logout-btn"
+            class="min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-800/70 font-bold text-xs shadow-md transition active:scale-95 cursor-pointer flex items-center justify-center gap-2 shrink-0">
+            <span>إنهاء جلسة الإدارة</span>
+            <span>🚪</span>
+          </button>
         </div>
-        <button type="button" id="logout-btn"
-          class="min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-800/70 font-bold text-xs shadow-md transition active:scale-95 cursor-pointer flex items-center justify-center gap-2 shrink-0">
-          <span>تسجيل الخروج</span>
-          <span>🚪</span>
-        </button>
-      </div>
-    `;
-    root.appendChild(securityCard);
+      `;
+      root.appendChild(securityCard);
+    }
 
     this.container.appendChild(root);
     this.attachEventListeners();
   }
 
   private attachEventListeners(): void {
-    // 1. Settings Form submit
-    const form = document.getElementById('settings-form') as HTMLFormElement;
+    // 1. Settings Form submit (Generator Profile + Per-Line Pricing + Max Capacity)
+    const form = document.getElementById('settings-form') as HTMLFormElement | null;
+    const saveProfileBtn = document.getElementById('save-profile-btn') as HTMLButtonElement | null;
+
     form?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (saveProfileBtn?.disabled) return;
+
       const genName = (document.getElementById('set-gen-name') as HTMLInputElement).value.trim();
       const phone = (document.getElementById('set-phone') as HTMLInputElement).value.trim();
-      const price = parseFloat((document.getElementById('set-price') as HTMLInputElement).value);
       const currency = (document.getElementById('set-currency') as HTMLInputElement).value.trim();
+      const maxCapacityAmperes = parseFloat(
+        (document.getElementById('set-max-capacity') as HTMLInputElement).value || '0'
+      );
+      const priceNormal = parseFloat(
+        (document.getElementById('set-price-normal') as HTMLInputElement).value
+      );
+      const priceGold = parseFloat(
+        (document.getElementById('set-price-gold') as HTMLInputElement).value
+      );
+      const priceNight = parseFloat(
+        (document.getElementById('set-price-night') as HTMLInputElement).value
+      );
+      const priceMorning = parseFloat(
+        (document.getElementById('set-price-morning') as HTMLInputElement).value
+      );
 
       if (!genName) {
         alert('اسم المولدة مطلوب');
         return;
       }
-      if (!Number.isFinite(price) || price <= 0) {
-        alert('سعر الأمبير غير صالح');
+      if (!Number.isFinite(maxCapacityAmperes) || maxCapacityAmperes < 0) {
+        alert('سعة المولدة القصوى غير صالحة');
         return;
+      }
+      if (
+        !Number.isFinite(priceNormal) ||
+        priceNormal <= 0 ||
+        !Number.isFinite(priceGold) ||
+        priceGold <= 0 ||
+        !Number.isFinite(priceNight) ||
+        priceNight <= 0 ||
+        !Number.isFinite(priceMorning) ||
+        priceMorning <= 0
+      ) {
+        alert('جميع أسعار الخطوط يجب أن تكون قيماً موجبة صالحة');
+        return;
+      }
+
+      if (saveProfileBtn) {
+        saveProfileBtn.disabled = true;
+        saveProfileBtn.textContent = 'جاري الحفظ…';
       }
 
       try {
         await db.updateCurrentTenantProfile({
           generatorName: genName,
           ownerPhone: phone,
-          defaultAmperePrice: price,
+          defaultAmperePrice: priceNormal,
+          maxCapacityAmperes,
           currency: currency || 'د.ع',
         });
-        alert('تم حفظ إعدادات المولدة ومزامنتها مع اشتراك المنصة بنجاح!');
+        await db.updateTenantLinePrices({
+          عادي: priceNormal,
+          ذهبي: priceGold,
+          ليلي: priceNight,
+          صباحي: priceMorning,
+        });
+        alert('تم حفظ بيانات المولدة وأسعار الخطوط بنجاح!');
         await this.render();
-      } catch (err: any) {
-        alert(`فشل الحفظ: ${err.message}`);
+      } catch (err) {
+        alert(`فشل الحفظ: ${errorMessage(err)}`);
+      } finally {
+        if (saveProfileBtn?.isConnected) {
+          saveProfileBtn.disabled = false;
+          saveProfileBtn.textContent = '💾 حفظ البيانات والأسعار';
+        }
       }
     });
 
-    // 2. License Activation button
-    const actBtn = document.getElementById('activate-license-btn');
-    const licInput = document.getElementById('license-key-input') as HTMLInputElement;
+    // 2. License Activation button (C-3: blocks self-unblock)
+    const actBtn = document.getElementById('activate-license-btn') as HTMLButtonElement | null;
+    const licInput = document.getElementById('license-key-input') as HTMLInputElement | null;
     const licFeedback = document.getElementById('license-feedback');
 
     actBtn?.addEventListener('click', async () => {
-      const code = licInput?.value.trim();
+      const code = licInput?.value.trim() || '';
       if (!code) {
         if (licFeedback) licFeedback.innerHTML = '<span class="text-rose-400">يرجى إدخال كود الترخيص</span>';
         return;
       }
 
-      if (licFeedback) licFeedback.innerHTML = '<span class="text-slate-400">جاري فحص التوقيع الرقمي للرخصة...</span>';
+      const tenant = this.tenant;
+      if (!tenant) {
+        if (licFeedback) {
+          licFeedback.innerHTML = '<span class="text-rose-400">❌ لا توجد مولدة حالية لربط الترخيص بها</span>';
+        }
+        return;
+      }
+
+      if (this.entitlement?.source === 'blocked' || tenant.isBlocked) {
+        if (licFeedback) {
+          licFeedback.innerHTML = `<span class="text-rose-400 font-bold">🚫 حساب هذه المولدة موقوف من قِبل الإدارة ولا يمكن إعادة تفعيله ذاتياً. يرجى التواصل مع ${escapeHtml(
+            this.platformCfg.supportName
+          )}.</span>`;
+        }
+        return;
+      }
+
+      if (licFeedback) {
+        licFeedback.innerHTML = '<span class="text-slate-400">جاري فحص التوقيع الرقمي للرخصة...</span>';
+      }
 
       const res = await licenseManager.verifyLicense(code);
       if (!res.isValid || !res.payload) {
@@ -479,13 +683,9 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
         return;
       }
       if (res.payload.system !== 'ampereji') {
-        if (licFeedback) licFeedback.innerHTML = '<span class="text-rose-400">❌ هذا الكود لا يخص منظومة أمبيرجي</span>';
-        return;
-      }
-
-      const tenant = this.tenant;
-      if (!tenant) {
-        if (licFeedback) licFeedback.innerHTML = '<span class="text-rose-400">❌ لا توجد مولدة حالية لربط الترخيص بها</span>';
+        if (licFeedback) {
+          licFeedback.innerHTML = '<span class="text-rose-400">❌ هذا الكود لا يخص منظومة أمبيرجي</span>';
+        }
         return;
       }
 
@@ -493,18 +693,23 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
       const tenantPhone = normalizePhone(tenant.phone);
       if (licensePhone && tenantPhone && licensePhone !== tenantPhone) {
         const proceed = confirm(
-          `تنبيه: كود الترخيص صادر لرقم هاتف مختلف (${res.payload.ownerPhone}).\nهل أنت متأكد من ربطه بهذه المولدة؟`
+          `⚠️ تحذير هام: كود الترخيص صادر لرقم هاتف مختلف (${res.payload.ownerPhone}) عن رقم هذه المولدة (${tenant.phone}).\nتأكد من أنك تستخدم الكود الصحيح الخاص بمولدتك.\n\nهل تريد المتابعة وتطبيق هذا الترخيص؟`
         );
-        if (!proceed) return;
+        if (!proceed) {
+          if (licFeedback) {
+            licFeedback.innerHTML = '<span class="text-amber-300">تم إلغاء تطبيق الترخيص لعدم تطابق رقم الهاتف.</span>';
+          }
+          return;
+        }
       }
 
       try {
-        const applied = await db.applyLicenseToTenant(tenant.id, code);
+        const applied = await db.applyLicenseToTenant(tenant.id, code, { allowUnblock: false });
         alert(`🎉 تهانينا! تم تفعيل ترخيص المنظومة بنجاح لصالح: ${applied.generatorName}`);
         await this.render();
-      } catch (err: any) {
+      } catch (err) {
         if (licFeedback) {
-          licFeedback.innerHTML = `<span class="text-rose-400">❌ ${escapeHtml(err.message || 'فشل تفعيل الترخيص')}</span>`;
+          licFeedback.innerHTML = `<span class="text-rose-400">❌ ${escapeHtml(errorMessage(err))}</span>`;
         }
       }
     });
@@ -529,7 +734,9 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
     const integrityBtn = document.getElementById('check-integrity-btn');
     const integrityFeedback = document.getElementById('integrity-feedback');
     integrityBtn?.addEventListener('click', async () => {
-      if (integrityFeedback) integrityFeedback.innerHTML = '<span class="text-slate-400">جاري فحص الجداول...</span>';
+      if (integrityFeedback) {
+        integrityFeedback.innerHTML = '<span class="text-slate-400">جاري فحص الجداول...</span>';
+      }
       try {
         const res = await db.checkIntegrity();
         if (res.ok) {
@@ -542,8 +749,10 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
             integrityFeedback.innerHTML = `<span class="text-rose-400 font-bold">⚠️ تم رصد أخطاء: ${escapeHtml(res.details.join(', '))}</span>`;
           }
         }
-      } catch (err: any) {
-        if (integrityFeedback) integrityFeedback.innerHTML = `<span class="text-rose-400">خطأ: ${escapeHtml(err.message)}</span>`;
+      } catch (err) {
+        if (integrityFeedback) {
+          integrityFeedback.innerHTML = `<span class="text-rose-400">خطأ: ${escapeHtml(errorMessage(err))}</span>`;
+        }
       }
     });
 
@@ -552,14 +761,14 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
     exportBtn?.addEventListener('click', async () => {
       try {
         await backupManager.exportDatabaseFile();
-        this.settings = await db.getSettings();
-      } catch (err: any) {
-        alert(`فشل تصدير النسخة: ${err.message}`);
+        await this.render();
+      } catch (err) {
+        alert(`فشل تصدير النسخة: ${errorMessage(err)}`);
       }
     });
 
-    // 6. Restore Backup
-    const restoreInput = document.getElementById('restore-file-input') as HTMLInputElement;
+    // 6. Restore Backup from file
+    const restoreInput = document.getElementById('restore-file-input') as HTMLInputElement | null;
     restoreInput?.addEventListener('change', async (e) => {
       const file = (e.target as HTMLInputElement).files?.[0];
       if (!file) return;
@@ -576,32 +785,90 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
         const res = await backupManager.restoreDatabaseFromFile(file);
         alert(res.message);
         if (res.success && db.isUsingOpfs()) {
-          // OPFS files persist across reloads; start clean with the restored DB.
-          // In RAM mode importDatabaseBinary already emits db-reloaded, so the
-          // current tab re-renders with the restored data instead of losing it
-          // to a reload the in-memory engine cannot survive.
           window.location.reload();
         }
-      } catch (err: any) {
-        alert(`فشلت الاستعادة: ${err.message}`);
+      } catch (err) {
+        alert(`فشلت الاستعادة: ${errorMessage(err)}`);
       } finally {
         restoreInput.value = '';
       }
     });
 
-    // 7. Logout button
+    // 7. Manual OPFS Snapshot button
+    const manualSnapBtn = document.getElementById('manual-snapshot-btn') as HTMLButtonElement | null;
+    manualSnapBtn?.addEventListener('click', async () => {
+      if (manualSnapBtn.disabled) return;
+      manualSnapBtn.disabled = true;
+      manualSnapBtn.textContent = 'جاري حفظ اللقطة…';
+      try {
+        const name = await backupManager.createOpfsSnapshot('manual_settings');
+        alert(`✅ تم أخذ اللقطة الاحتياطية بنجاح: ${name}`);
+        await this.render();
+      } catch (err) {
+        alert(`تعذر إنشاء اللقطة: ${errorMessage(err)}`);
+      } finally {
+        if (manualSnapBtn.isConnected) {
+          manualSnapBtn.disabled = false;
+          manualSnapBtn.textContent = '📸 أخذ لقطة فورية';
+        }
+      }
+    });
+
+    // 8. OPFS Snapshot Restore buttons
+    this.container.querySelectorAll<HTMLButtonElement>('[data-restore-snapshot]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const snapName = btn.dataset.restoreSnapshot;
+        if (!snapName) return;
+
+        if (
+          !confirm(
+            `هل أنت متأكد من استعادة اللقطة «${snapName}»؟\nسيتم استبدال بيانات قاعدة البيانات الحالية بمحتوى هذه اللقطة.`
+          )
+        ) {
+          return;
+        }
+
+        try {
+          const res = await backupManager.restoreOpfsSnapshot(snapName);
+          alert(res.message);
+          if (res.success && db.isUsingOpfs()) {
+            window.location.reload();
+          } else if (res.success) {
+            await this.render();
+          }
+        } catch (err) {
+          alert(`فشلت استعادة اللقطة: ${errorMessage(err)}`);
+        }
+      });
+    });
+
+    // 9. Admin Logout button (restores preview tenant & navigates to #subscribers)
     const logoutBtn = document.getElementById('logout-btn');
-    logoutBtn?.addEventListener('click', () => {
+    logoutBtn?.addEventListener('click', async () => {
       const confirmed = confirm(
-        'هل أنت متأكد من تسجيل الخروج؟\n\nسيتم إنهاء الجلسة الحالية وقفل لوحة التحكم للتبديل أو الحماية.'
+        'هل أنت متأكد من إنهاء جلسة الإدارة؟\nسيتم إغلاق صلاحيات المدير والعودة إلى شاشة المشتركين.'
       );
       if (!confirmed) return;
 
-      authService.logout();
-      sessionStorage.clear();
+      let prevTenantId: string | null = null;
+      try {
+        prevTenantId = sessionStorage.getItem(APP_CONFIG.storageKeys.previewPreviousTenant);
+        sessionStorage.removeItem(APP_CONFIG.storageKeys.previewPreviousTenant);
+      } catch {
+        prevTenantId = null;
+      }
 
-      // Navigate to login / lock screen
-      window.location.hash = '#login';
+      if (prevTenantId) {
+        try {
+          await db.setCurrentTenant(prevTenantId);
+        } catch {
+          await db.ensureActiveTenant();
+        }
+        window.dispatchEvent(new CustomEvent('ampereji:preview-changed'));
+      }
+
+      authService.logout();
+      window.location.hash = '#subscribers';
     });
   }
 
@@ -609,16 +876,8 @@ ${ownerPhone ? `• رقم الهاتف: ${ownerPhone}\n` : ''}• نوع الت
     if (!value) return fallback;
     const time = new Date(value).getTime();
     if (!Number.isFinite(time)) return fallback;
-    return new Date(time).toLocaleDateString('ar-IQ');
-  }
-
-  private remainingLabel(value: string | null | undefined): string {
-    if (!value) return 'غير محدد';
-    const time = new Date(value).getTime();
-    if (!Number.isFinite(time)) return 'غير محدد';
-    const days = Math.ceil((time - Date.now()) / (24 * 60 * 60 * 1000));
-    if (days > 0) return `${days} يوماً`;
-    if (days === 0) return 'ينتهي اليوم';
-    return `منتهي منذ ${Math.abs(days)} يوم`;
+    const date = new Date(time);
+    if (date.getFullYear() > 2090) return 'مدى الحياة ♾️';
+    return date.toLocaleDateString('ar-IQ');
   }
 }

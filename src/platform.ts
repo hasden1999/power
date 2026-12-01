@@ -53,6 +53,40 @@ export class PlatformManager {
   }
 
   /**
+   * Detect the exact active display mode respecting WebView/in-app browser restrictions.
+   */
+  private detectDisplayMode(
+    isIOSStandalone: boolean,
+    isInAppBrowser: boolean
+  ): { isStandalone: boolean; displayMode: DisplayMode } {
+    if (isInAppBrowser) {
+      return { isStandalone: false, displayMode: 'browser' };
+    }
+
+    const hasMatchMedia = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
+    if (hasMatchMedia) {
+      if (window.matchMedia('(display-mode: fullscreen)').matches) {
+        return { isStandalone: true, displayMode: 'fullscreen' };
+      }
+      if (window.matchMedia('(display-mode: standalone)').matches) {
+        return { isStandalone: true, displayMode: 'standalone' };
+      }
+      if (window.matchMedia('(display-mode: minimal-ui)').matches) {
+        return { isStandalone: true, displayMode: 'minimal-ui' };
+      }
+    }
+
+    const hasAndroidAppReferrer =
+      typeof document !== 'undefined' && document.referrer.startsWith('android-app://');
+
+    if (isIOSStandalone || hasAndroidAppReferrer) {
+      return { isStandalone: true, displayMode: 'standalone' };
+    }
+
+    return { isStandalone: false, displayMode: 'browser' };
+  }
+
+  /**
    * Evaluate the execution platform, display mode, and storage capabilities
    */
   public evaluatePlatform(): PlatformInfo {
@@ -91,6 +125,7 @@ export class PlatformManager {
 
     // 2. Detect In-App Browsers (WebViews)
     const inAppSignatures: Record<string, RegExp> = {
+      whatsapp: /WhatsApp/i,
       telegram: /Telegram/i,
       instagram: /Instagram/i,
       facebook: /FBAN|FBAV/i,
@@ -120,21 +155,9 @@ export class PlatformManager {
       if (!inAppBrowserName) inAppBrowserName = 'iosWebview';
     }
 
-    // 3. Detect Standalone PWA mode
+    // 3. Detect exact displayMode & Standalone PWA mode
     // Standalone mode is strictly false if inside an in-app browser (ADV-PL-4)
-    const hasStandaloneDisplayMode =
-      (typeof window.matchMedia === 'function' &&
-        (window.matchMedia('(display-mode: standalone)').matches ||
-          window.matchMedia('(display-mode: fullscreen)').matches ||
-          window.matchMedia('(display-mode: minimal-ui)').matches)) ||
-      isIOSStandalone;
-
-    const hasAndroidAppReferrer =
-      typeof document !== 'undefined' && document.referrer.startsWith('android-app://');
-
-    const isStandalone = !isInAppBrowser && (hasStandaloneDisplayMode || hasAndroidAppReferrer);
-
-    const displayMode: DisplayMode = isStandalone ? 'standalone' : 'browser';
+    const { isStandalone, displayMode } = this.detectDisplayMode(isIOSStandalone, isInAppBrowser);
 
     // 4. Detect iOS Safari
     const isOtherIOSBrowser = /CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo/i.test(ua);
@@ -194,7 +217,7 @@ export class PlatformManager {
         typeof sessionStorage !== 'undefined' &&
         sessionStorage.getItem(APP_CONFIG.storageKeys.demoMode) === 'true'
       );
-    } catch (_) {
+    } catch {
       return false;
     }
   }
@@ -202,24 +225,41 @@ export class PlatformManager {
   private initEventListeners(): void {
     if (typeof window === 'undefined') return;
 
-    // Listen for display mode changes (e.g. installed or launched)
+    // Listen for display mode changes (e.g. installed or launched), strictly respecting !isInAppBrowser
     try {
       if (typeof window.matchMedia === 'function') {
         const mq = window.matchMedia('(display-mode: standalone)');
         mq.addEventListener?.('change', (e) => {
+          const isInApp = this.state.isInAppBrowser;
+          let nextDisplayMode: DisplayMode = 'browser';
+          if (!isInApp) {
+            if (e.matches) {
+              nextDisplayMode = 'standalone';
+            } else if (window.matchMedia('(display-mode: fullscreen)').matches) {
+              nextDisplayMode = 'fullscreen';
+            } else if (window.matchMedia('(display-mode: minimal-ui)').matches) {
+              nextDisplayMode = 'minimal-ui';
+            } else {
+              nextDisplayMode = 'browser';
+            }
+          }
+          const nextStandalone = !isInApp && nextDisplayMode !== 'browser';
+
           this.updateState({
-            isStandalone: e.matches,
-            displayMode: e.matches ? 'standalone' : 'browser',
-            storageMode: e.matches
+            isStandalone: nextStandalone,
+            displayMode: nextDisplayMode,
+            storageMode: nextStandalone
               ? 'persistent'
               : this.isDemoApproved()
                 ? 'ephemeral'
                 : 'blocked',
-            recommendedStorageMode: e.matches ? 'opfs' : 'memory',
+            recommendedStorageMode: nextStandalone ? 'opfs' : 'memory',
           });
         });
       }
-    } catch (_) {}
+    } catch {
+      // Ignore matchMedia listener errors on unsupported browsers
+    }
 
     // Capture beforeinstallprompt for Chromium/Android
     window.addEventListener('beforeinstallprompt', (e: Event) => {
@@ -229,7 +269,7 @@ export class PlatformManager {
       window.dispatchEvent(new CustomEvent('ampereji:installprompt-ready'));
     });
 
-    // Listen for successful installation
+    // Listen for successful installation (ADV-SW-1)
     window.addEventListener('appinstalled', () => {
       this.deferredPrompt = null;
       this.clearSnooze();
@@ -304,7 +344,9 @@ export class PlatformManager {
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.setItem(APP_CONFIG.storageKeys.demoMode, 'true');
       }
-    } catch (_) {}
+    } catch {
+      // Ignore storage access failures in private browsing
+    }
     this.updateState({ storageMode: 'ephemeral' });
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('ampereji:demo-mode-activated'));
@@ -320,7 +362,9 @@ export class PlatformManager {
         const snoozeUntil = Date.now() + days * 24 * 60 * 60 * 1000;
         localStorage.setItem(APP_CONFIG.storageKeys.installSnoozeUntil, snoozeUntil.toString());
       }
-    } catch (_) {}
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('ampereji:install-snoozed'));
     }
@@ -359,7 +403,7 @@ export class PlatformManager {
 
       const remainingHours = Math.ceil((timestamp - now) / (1000 * 60 * 60));
       return { isSnoozed: true, snoozeUntil: timestamp, remainingHours };
-    } catch (_) {
+    } catch {
       return { isSnoozed: false, snoozeUntil: null, remainingHours: 0 };
     }
   }
@@ -372,14 +416,16 @@ export class PlatformManager {
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem(APP_CONFIG.storageKeys.installSnoozeUntil);
       }
-    } catch (_) {}
+    } catch {
+      // Ignore storage removal errors
+    }
   }
 }
 
 export const platform = new PlatformManager();
 
 /**
- * Returns database initialization parameters for Milestone 2 Web Worker
+ * Returns database initialization parameters aligned with src/db/worker.ts
  */
 export function getDatabaseInitConfig(): {
   filename: string;
@@ -389,7 +435,7 @@ export function getDatabaseInitConfig(): {
   const info = platform.getPlatformInfo();
   if (info.isStandalone) {
     return {
-      filename: '/ampereji.sqlite',
+      filename: '/ampereji.sqlite3',
       vfs: 'opfs',
       isEphemeral: false,
     };

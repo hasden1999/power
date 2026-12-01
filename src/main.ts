@@ -55,9 +55,14 @@ class AmperejiApp {
   private screenContainer: HTMLElement | null = null;
   private bottomNav: BottomNav | null = null;
   private headerActions: HTMLElement | null = null;
+  private brandNameEl: HTMLElement | null = null;
+  private modeBadgeEl: HTMLElement | null = null;
+  private previewBannerEl: HTMLElement | null = null;
   private isSunlightMode = false;
   private dbReady = false;
+  private reinitInProgress = false;
   private navigationToken = 0;
+  private previewRenderToken = 0;
   private renderQueue: Promise<void> = Promise.resolve();
 
   constructor() {}
@@ -72,6 +77,10 @@ class AmperejiApp {
     document.documentElement.lang = 'ar';
     document.documentElement.dir = 'rtl';
 
+    // Restore persisted sunlight high-contrast theme preference on documentElement only
+    this.isSunlightMode = this.readSunlightPreference();
+    document.documentElement.classList.toggle('sunlight-mode', this.isSunlightMode);
+
     // Mount browser warning banner (shows only in browser mode)
     const warningBanner = new BrowserWarningBanner();
     warningBanner.mount(root);
@@ -83,6 +92,12 @@ class AmperejiApp {
     // Header
     const header = this.buildHeader();
     layout.appendChild(header);
+
+    // Sticky Admin Preview Banner (directly below header, hidden unless active)
+    this.previewBannerEl = document.createElement('div');
+    this.previewBannerEl.id = 'admin-preview-banner';
+    this.previewBannerEl.className = 'hidden sticky top-[65px] z-20 px-4 py-2 bg-purple-950/95 border-b border-purple-700/80 backdrop-blur-md shadow-md';
+    layout.appendChild(this.previewBannerEl);
 
     // Main Viewport
     const main = document.createElement('main');
@@ -140,8 +155,9 @@ class AmperejiApp {
       await authService.validateSession();
       await db.ensureActiveTenant();
       await db.reconcileTenantStatuses();
+      await this.applyPlatformBranding();
       console.log('[Ampereji] Database ready:', dbInfo);
-    } catch (err: any) {
+    } catch (err) {
       console.error('[Ampereji] Database init failed:', err);
       this.renderStartupError(loadingBox, err);
       return;
@@ -152,6 +168,117 @@ class AmperejiApp {
     await this.applyScreen(this.resolveScreenFromHash(), false);
 
     this.bindGlobalEvents();
+  }
+
+  private readSunlightPreference(): boolean {
+    try {
+      return localStorage.getItem(APP_CONFIG.storageKeys.themePreference) === 'sunlight';
+    } catch {
+      return false;
+    }
+  }
+
+  private writeSunlightPreference(enabled: boolean): void {
+    try {
+      localStorage.setItem(
+        APP_CONFIG.storageKeys.themePreference,
+        enabled ? 'sunlight' : 'dark'
+      );
+    } catch {
+      // Ignore storage errors in private browsing
+    }
+  }
+
+  private getPreviewPreviousTenantId(): string | null {
+    try {
+      const value = sessionStorage.getItem(APP_CONFIG.storageKeys.previewPreviousTenant);
+      return value && value.trim() ? value.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private clearPreviewPreviousTenantId(): void {
+    try {
+      sessionStorage.removeItem(APP_CONFIG.storageKeys.previewPreviousTenant);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private async applyPlatformBranding(): Promise<void> {
+    if (!this.dbReady) return;
+    try {
+      const cfg = await db.getPlatformConfig();
+      if (this.brandNameEl) {
+        this.brandNameEl.textContent = cfg.shortName || APP_CONFIG.shortName;
+      }
+      document.title = cfg.appName || APP_CONFIG.name;
+    } catch {
+      // Keep default branding if config cannot be read
+    }
+  }
+
+  private async updatePreviewBanner(): Promise<void> {
+    if (!this.previewBannerEl) return;
+
+    const token = ++this.previewRenderToken;
+    const prevTenantId = this.getPreviewPreviousTenantId();
+    const shouldShow =
+      this.dbReady &&
+      authService.isSuperAdmin() &&
+      this.currentScreen !== 'saas' &&
+      Boolean(prevTenantId);
+
+    if (!shouldShow || !prevTenantId) {
+      this.previewBannerEl.classList.add('hidden');
+      this.previewBannerEl.replaceChildren();
+      return;
+    }
+
+    let currentTenantName = 'المولدة المختارة';
+    try {
+      const currentTenant = await db.getCurrentTenant();
+      if (currentTenant?.name) {
+        currentTenantName = currentTenant.name;
+      }
+    } catch {
+      // Use fallback label
+    }
+
+    if (token !== this.previewRenderToken || !this.previewBannerEl) return;
+
+    const inner = document.createElement('div');
+    inner.className =
+      'max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs';
+
+    const label = document.createElement('div');
+    label.className = 'text-purple-100 font-bold flex items-center gap-1.5';
+    label.textContent = `👁️ وضع معاينة الإدارة: أنت تستعرض مولدة «${currentTenantName}» حالياً`;
+
+    const exitBtn = document.createElement('button');
+    exitBtn.type = 'button';
+    exitBtn.className =
+      'min-h-[36px] px-3.5 py-1 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow transition active:scale-95 cursor-pointer shrink-0';
+    exitBtn.textContent = '↩️ إنهاء المعاينة والعودة للإدارة';
+    exitBtn.addEventListener('click', async () => {
+      exitBtn.disabled = true;
+      try {
+        await db.setCurrentTenant(prevTenantId);
+      } catch {
+        await db.ensureActiveTenant();
+      } finally {
+        this.clearPreviewPreviousTenantId();
+        window.dispatchEvent(new CustomEvent('ampereji:preview-changed'));
+        await this.navigateTo('saas');
+      }
+    });
+
+    inner.appendChild(label);
+    inner.appendChild(exitBtn);
+
+    this.previewBannerEl.replaceChildren(inner);
+    this.previewBannerEl.classList.remove('hidden');
   }
 
   private bindGlobalEvents(): void {
@@ -168,22 +295,35 @@ class AmperejiApp {
 
     window.addEventListener('ampereji:auth-changed', () => {
       this.updateHeaderActions();
+      void this.updatePreviewBanner();
+    });
+
+    window.addEventListener('ampereji:preview-changed', () => {
+      void this.updatePreviewBanner();
+    });
+
+    window.addEventListener('ampereji:platform-config-changed', () => {
+      void this.applyPlatformBranding();
     });
 
     window.addEventListener('ampereji:db-reloaded', async () => {
       // A restored database may not contain the current admin account.
+      this.clearPreviewPreviousTenantId();
       authService.logout();
       try {
         await authService.ensureDefaultAdmin();
         await db.ensureActiveTenant();
         await db.reconcileTenantStatuses();
+        await this.applyPlatformBranding();
       } catch (err) {
         console.warn('[Ampereji] Post-restore refresh warning:', err);
       }
+      await this.updatePreviewBanner();
       await this.refreshCurrentScreen();
     });
 
     window.addEventListener('ampereji:tenant-changed', async () => {
+      await this.updatePreviewBanner();
       if (this.currentScreen !== 'saas') {
         await this.refreshCurrentScreen();
       }
@@ -193,6 +333,46 @@ class AmperejiApp {
       await db.init();
       await this.refreshCurrentScreen();
     });
+
+    // Upgrade seamlessly from ephemeral memory DB to persistent OPFS upon PWA install (C4)
+    platform.subscribe((info) => {
+      this.updateModeBadge(info.isStandalone);
+      if (
+        info.storageMode === 'persistent' &&
+        this.dbReady &&
+        !db.isUsingOpfs() &&
+        !this.reinitInProgress
+      ) {
+        this.reinitInProgress = true;
+        void (async () => {
+          try {
+            const res = await db.reinitForPersistentStorage();
+            if (res.isOpfs) {
+              await authService.ensureDefaultAdmin();
+              await db.ensureActiveTenant();
+              await db.reconcileTenantStatuses();
+              await this.applyPlatformBranding();
+              await this.updatePreviewBanner();
+              await this.refreshCurrentScreen();
+            }
+          } catch (err) {
+            console.warn('[Ampereji] OPFS upgrade on install failed:', err);
+          } finally {
+            this.reinitInProgress = false;
+          }
+        })();
+      }
+    });
+  }
+
+  private updateModeBadge(isStandalone: boolean): void {
+    if (!this.modeBadgeEl) return;
+    this.modeBadgeEl.className = `hidden lg:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+      isStandalone
+        ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
+        : 'bg-amber-950 text-amber-300 border-amber-800'
+    }`;
+    this.modeBadgeEl.textContent = isStandalone ? 'تطبيق مثبت 📱' : 'متصفح ويب 🌐';
   }
 
   private resolveScreenFromHash(): ScreenId {
@@ -252,6 +432,7 @@ class AmperejiApp {
     }
 
     this.updateHeaderActions();
+    void this.updatePreviewBanner();
     window.scrollTo({ top: 0, behavior: 'smooth' });
     await this.renderCurrentScreen(token);
   }
@@ -278,6 +459,7 @@ class AmperejiApp {
     const brandName = document.createElement('h1');
     brandName.className = 'font-black text-lg text-white tracking-wide leading-tight';
     brandName.textContent = APP_CONFIG.shortName;
+    this.brandNameEl = brandName;
 
     const brandDesc = document.createElement('p');
     brandDesc.className = 'text-[11px] text-cyan-400 font-semibold';
@@ -299,28 +481,24 @@ class AmperejiApp {
     this.headerActions.id = 'header-dynamic-actions';
     this.headerActions.className = 'flex items-center gap-1.5 sm:gap-2';
 
-    // Sunlight High Contrast Toggle
+    // Sunlight High Contrast Toggle (documentElement only + persisted)
     const sunBtn = document.createElement('button');
     sunBtn.type = 'button';
     sunBtn.className =
       'min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 font-bold transition cursor-pointer flex items-center gap-1';
-    sunBtn.innerHTML = '☀️';
+    sunBtn.textContent = this.isSunlightMode ? '🌙' : '☀️';
     sunBtn.title = 'تبديل وضع النهار فائق التباين للعمل الميداني تحت أشعة الشمس';
     sunBtn.addEventListener('click', () => {
       this.isSunlightMode = !this.isSunlightMode;
       document.documentElement.classList.toggle('sunlight-mode', this.isSunlightMode);
-      document.body.classList.toggle('sunlight-mode', this.isSunlightMode);
-      sunBtn.innerHTML = this.isSunlightMode ? '🌙' : '☀️';
+      this.writeSunlightPreference(this.isSunlightMode);
+      sunBtn.textContent = this.isSunlightMode ? '🌙' : '☀️';
     });
 
     const info = platform.getPlatformInfo();
     const modeBadge = document.createElement('span');
-    modeBadge.className = `hidden lg:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-      info.isStandalone
-        ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
-        : 'bg-amber-950 text-amber-300 border-amber-800'
-    }`;
-    modeBadge.textContent = info.isStandalone ? 'تطبيق مثبت 📱' : 'متصفح ويب 🌐';
+    this.modeBadgeEl = modeBadge;
+    this.updateModeBadge(info.isStandalone);
 
     rightCol.appendChild(this.headerActions);
     rightCol.appendChild(sunBtn);
@@ -345,7 +523,7 @@ class AmperejiApp {
     backBtn.id = 'saas-admin-back-btn';
     backBtn.className =
       'min-h-[40px] px-3 py-1.5 rounded-xl bg-purple-950/70 hover:bg-purple-900 text-purple-200 border border-purple-800/70 font-black transition cursor-pointer flex items-center gap-1 shadow-sm';
-    backBtn.innerHTML = '<span>🛡️ العودة للإدارة</span>';
+    backBtn.textContent = '🛡️ العودة للإدارة';
     backBtn.title = 'العودة إلى لوحة تحكم مدير المنصة';
     backBtn.addEventListener('click', () => void this.navigateTo('saas'));
     this.headerActions.appendChild(backBtn);

@@ -125,7 +125,7 @@ export class MemoryDbBridge implements IDbBridge {
   public mutationCount = 0;
   public isPersisted = false;
 
-  async query<T = any>(sql: string, params?: any[]): Promise<T[]> {
+  async query<T = any>(sql: string, _params?: any[]): Promise<T[]> {
     // Basic query router for tests
     if (sql.includes('SELECT * FROM subscribers')) {
       return Array.from(this.subscribers.values()) as unknown as T[];
@@ -136,7 +136,7 @@ export class MemoryDbBridge implements IDbBridge {
     return [];
   }
 
-  async exec(sql: string, params?: any[]): Promise<{ rowsAffected: number; lastInsertRowid: number }> {
+  async exec(_sql: string, _params?: any[]): Promise<{ rowsAffected: number; lastInsertRowid: number }> {
     this.recordMutation();
     return { rowsAffected: 1, lastInsertRowid: this.mutationCount };
   }

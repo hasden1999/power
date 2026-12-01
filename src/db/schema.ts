@@ -1,6 +1,6 @@
 /**
  * src/db/schema.ts
- * Database schema definition, default seeds, and SaaS Multi-Tenant support
+ * Database schema definition, default seeds, and SaaS Multi-Tenant support (v4)
  */
 
 export const SCHEMA_SQL = `
@@ -10,13 +10,19 @@ CREATE TABLE IF NOT EXISTS tenants (
   owner_name TEXT NOT NULL,
   phone TEXT NOT NULL,
   address TEXT DEFAULT '',
-  plan TEXT DEFAULT 'trial' CHECK(plan IN ('trial','monthly','yearly')),
+  plan TEXT DEFAULT 'trial' CHECK(plan IN ('trial','monthly','yearly','lifetime')),
   plan_price REAL DEFAULT 0,
   status TEXT DEFAULT 'trial' CHECK(status IN ('active','trial','expired','blocked','pending')),
   expires_at TEXT NOT NULL,
   is_blocked INTEGER DEFAULT 0,
   license_key TEXT DEFAULT '',
   default_price REAL DEFAULT 12000,
+  price_normal REAL DEFAULT 12000,
+  price_gold REAL DEFAULT 18000,
+  price_night REAL DEFAULT 8000,
+  price_morning REAL DEFAULT 8000,
+  max_capacity_amperes REAL DEFAULT 0,
+  currency TEXT DEFAULT 'د.ع',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -41,9 +47,11 @@ CREATE TABLE IF NOT EXISTS subscribers (
   neighborhood TEXT DEFAULT '',
   alley TEXT DEFAULT '',
   house_number TEXT DEFAULT '',
+  board_number TEXT DEFAULT '',
   amperes REAL NOT NULL DEFAULT 1.0,
   line_type TEXT NOT NULL DEFAULT 'عادي' CHECK(line_type IN ('عادي','ذهبي','ليلي','صباحي')),
   line_status TEXT NOT NULL DEFAULT 'نشط' CHECK(line_status IN ('نشط','مقطوع','معلق')),
+  is_archived INTEGER NOT NULL DEFAULT 0,
   notes TEXT DEFAULT '',
   tenant_id TEXT DEFAULT 'tenant-default',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -52,9 +60,12 @@ CREATE TABLE IF NOT EXISTS subscribers (
 
 CREATE TABLE IF NOT EXISTS billing (
   id TEXT PRIMARY KEY,
-  subscriber_id TEXT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
+  subscriber_id TEXT NOT NULL REFERENCES subscribers(id) ON DELETE RESTRICT,
   month INTEGER NOT NULL,
   year INTEGER NOT NULL,
+  amperes REAL NOT NULL DEFAULT 0,
+  line_type TEXT NOT NULL DEFAULT 'عادي',
+  previous_debt REAL NOT NULL DEFAULT 0,
   price_per_ampere REAL NOT NULL,
   total_due REAL NOT NULL,
   total_paid REAL NOT NULL DEFAULT 0,
@@ -65,6 +76,18 @@ CREATE TABLE IF NOT EXISTS billing (
   tenant_id TEXT DEFAULT 'tenant-default',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(subscriber_id, month, year)
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id TEXT PRIMARY KEY,
+  bill_id TEXT NOT NULL REFERENCES billing(id) ON DELETE CASCADE,
+  subscriber_id TEXT NOT NULL REFERENCES subscribers(id) ON DELETE RESTRICT,
+  receipt_no TEXT NOT NULL,
+  amount REAL NOT NULL CHECK(amount > 0),
+  paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+  notes TEXT DEFAULT '',
+  tenant_id TEXT DEFAULT 'tenant-default',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS expenses (
@@ -93,7 +116,7 @@ CREATE TABLE IF NOT EXISTS backup_log (
 
 /**
  * Indexes are separated from table creation so old databases can receive the
- * new tenant_id columns before the indexes that depend on them are created.
+ * new columns before the indexes that depend on them are created.
  */
 export const INDEXES_SQL = `
 CREATE INDEX IF NOT EXISTS idx_tenants_phone ON tenants(phone);
@@ -104,13 +127,19 @@ CREATE INDEX IF NOT EXISTS idx_subscribers_name ON subscribers(full_name);
 CREATE INDEX IF NOT EXISTS idx_subscribers_status ON subscribers(line_status);
 CREATE INDEX IF NOT EXISTS idx_subscribers_phone ON subscribers(phone);
 CREATE INDEX IF NOT EXISTS idx_subscribers_tenant ON subscribers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_subscribers_tenant_status ON subscribers(tenant_id, line_status, is_archived);
 CREATE INDEX IF NOT EXISTS idx_billing_cycle ON billing(year, month);
 CREATE INDEX IF NOT EXISTS idx_billing_subscriber ON billing(subscriber_id);
 CREATE INDEX IF NOT EXISTS idx_billing_status ON billing(status);
 CREATE INDEX IF NOT EXISTS idx_billing_tenant ON billing(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_billing_tenant_cycle ON billing(tenant_id, year, month);
+CREATE INDEX IF NOT EXISTS idx_billing_tenant_remaining ON billing(tenant_id, remaining);
+CREATE INDEX IF NOT EXISTS idx_payments_bill ON payments(bill_id);
+CREATE INDEX IF NOT EXISTS idx_payments_tenant ON payments(tenant_id, paid_at);
 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 CREATE INDEX IF NOT EXISTS idx_expenses_type ON expenses(expense_type);
 CREATE INDEX IF NOT EXISTS idx_expenses_tenant ON expenses(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_expenses_tenant_date ON expenses(tenant_id, expense_date);
 `;
 
 export const DEFAULT_SETTINGS: Record<string, string> = {
@@ -118,9 +147,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   owner_phone: '',
   default_ampere_price: '12000',
   currency: 'د.ع',
-  trial_start_date: new Date().toISOString(),
   license_key: '',
-  db_version: '3',
+  last_seen_epoch: '0',
+  db_version: '4',
   modification_count: '0',
   last_backup: '',
   last_external_export: '',
@@ -137,11 +166,16 @@ export const DEFAULT_TENANT = {
   owner_name: 'صاحب المولدة',
   phone: '',
   address: '',
-  plan: 'trial',
+  plan: 'trial' as const,
   plan_price: 0,
-  status: 'trial',
-  expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+  status: 'trial' as const,
   is_blocked: 0,
   license_key: '',
   default_price: 12000,
+  price_normal: 12000,
+  price_gold: 18000,
+  price_night: 8000,
+  price_morning: 8000,
+  max_capacity_amperes: 0,
+  currency: 'د.ع',
 };

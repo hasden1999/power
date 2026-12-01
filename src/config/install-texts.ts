@@ -18,7 +18,7 @@ export const AR_INSTALL_TEXTS = {
     fullName: 'أمبيرجي (نظام إدارة المولدات الأهلية)',
     tagline: 'منظومة الجباية وإدارة المشتركين وحسابات الديزل',
     badgeOffline: 'يعمل 100% بدون إنترنت',
-    badgeZeroCdn: 'تخزين محلي مشفر ومحمي',
+    badgeZeroCdn: 'تخزين محلي معزول وآمن',
   },
 
   banner: {
@@ -27,7 +27,7 @@ export const AR_INSTALL_TEXTS = {
     benefits: [
       {
         icon: 'database',
-        title: 'قاعدة بيانات محلية مشفرة (OPFS)',
+        title: 'قاعدة بيانات محلية دائمة (OPFS)',
         desc: 'حفظ دائم للمشتركين والديون على هاتفك محمي من المسح التلقائي.',
       },
       {

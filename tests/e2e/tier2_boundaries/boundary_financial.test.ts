@@ -66,7 +66,7 @@ describe('Tier 2: Boundary & Corner Cases - Financial Engine & Collections', () 
   });
 
   it('B-FN-3: handles small LED line amperage (0.25 A) correctly', async () => {
-    const sub = await db.addSubscriber({
+    await db.addSubscriber({
       fullName: 'خط إنارة بسيط (ربع أمبير)',
       phone: '07700000000',
       street: 'الزقاق',
@@ -85,7 +85,7 @@ describe('Tier 2: Boundary & Corner Cases - Financial Engine & Collections', () 
   });
 
   it('B-FN-4: handles heavy commercial amperage (150 A) for large factories/bakeries', async () => {
-    const sub = await db.addSubscriber({
+    await db.addSubscriber({
       fullName: 'مخبز وصمون اليرموك',
       phone: '07803333333',
       street: 'الشارع التجاري',
